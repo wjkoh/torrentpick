@@ -106,21 +106,21 @@ func printRootUsage(w io.Writer, version string) {
 	fmt.Fprintf(w, `torrentpick %s - selective multi-torrent downloader (TUI + daemon + agent CLI)
 
 Interactive TUI:
-  torrentpick [flags] <torrent|dir> ...   Search torrents and manage live transfers
+  torrentpick [flags] <torrent|dir> ...   Search torrents and manage live transfers (auto-starts daemon)
   torrentpick                             View and manage live daemon transfers
 
 Transfers & Daemon:
   torrentpick status [-v | --json | --debug]          Show daemon and transfer status
-  torrentpick pause <job-id>                          Pause a transfer
-  torrentpick resume <job-id>                         Resume a paused transfer
-  torrentpick remove <job-id | --completed | --all>   Remove transfer(s)
+  torrentpick pause [flags] <job-id>                  Pause a transfer
+  torrentpick resume [flags] <job-id>                 Resume a paused transfer
+  torrentpick remove [flags] <job-id|--completed|--all> Remove transfer(s)
   torrentpick daemon [--stop]                         Run or stop the background daemon
 
 Headless / AI-Agent Automation:
   torrentpick list [flags] <torrent|dir> ...          Search files (--json / --ndjson / --sort)
   torrentpick download [flags] <torrent|dir> ...      Non-interactive download (--select / --match / --from-stdin)
 
-Common Flags:
+Common Flags (place flags before positional arguments):
   -o, --out <dir>          Destination directory (default "./downloads")
   -q, --query <text>       Search filter (multi-word AND, !exclude)
       --flatten            Save files directly in -o without nested folders
@@ -129,8 +129,11 @@ Common Flags:
       --standalone         Foreground download without daemon (defaults to no seeding)
   -V, --version            Print version
 
+Environment:
+  TORRENTPICK_STATE_DIR    Override daemon state dir (default $XDG_STATE_HOME/torrentpick or ~/.local/state/torrentpick)
+
 Exit Codes:  0 ok  ·  1 runtime error  ·  2 usage error  ·  3 safety cap exceeded
-Run 'torrentpick <command> --help' for all subcommand flags.
+Run 'torrentpick <command> --help' for subcommand flags, examples, and JSON schemas.
 `, version)
 }
 
@@ -179,8 +182,24 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&ndjsonOut, "ndjson", false, "Emit one JSON object per line (NDJSON) on stdout")
 	fs.IntVar(&limit, "limit", 0, "Maximum entries to return (0 = unlimited)")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: torrentpick list [flags] <file.torrent|dir> [...]\n\nFlags:\n")
+		fmt.Fprintf(stderr, `Usage: torrentpick list [flags] <file.torrent|dir> [...]
+
+Indexes one or more .torrent files or directories concurrently and filters entries.
+Note: Place all flags before <file.torrent|dir> arguments.
+
+Flags:
+`)
 		fs.PrintDefaults()
+		fmt.Fprintf(stderr, `
+JSON Output:
+  --json    {"total_indexed", "matched", "returned", "total_bytes", "entries": [Entry]}
+  --ndjson  One Entry JSON object per line (pipe directly into 'torrentpick download --from-stdin')
+  Entry     {"id", "torrent_path", "torrent_name", "index", "path", "size_bytes", "size_label"}
+
+Examples:
+  torrentpick list --json --sort size-desc -q "climate 2026 !demo" ~/torrents/
+  torrentpick list --ndjson -q "Sintel_meta" Sintel.torrent | torrentpick download --from-stdin --dry-run --json
+`)
 	}
 
 	if err := fs.Parse(args); err != nil {
@@ -271,17 +290,21 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 	fs.SetOutput(stderr)
 	fs.StringVar(&cfg.OutDir, "o", "./downloads", "Target local directory for downloaded files")
 	fs.StringVar(&cfg.OutDir, "out", "./downloads", "Target local directory for downloaded files")
-	fs.StringVar(&cfg.Query, "q", "", "Initial search query for interactive picker")
-	fs.StringVar(&cfg.Query, "query", "", "Initial search query for interactive picker")
+	if interactive {
+		fs.StringVar(&cfg.Query, "q", "", "Initial search query for interactive picker")
+		fs.StringVar(&cfg.Query, "query", "", "Initial search query for interactive picker")
+	}
 	fs.StringVar(&cfg.Match, "match", "", "Non-interactive multi-word AND / !exclude filter")
 	fs.StringVar(&cfg.MatchRegex, "match-regex", "", "Non-interactive RE2 regex filter on file path")
 	fs.StringVar(&cfg.SelectIDs, "select", "", "Non-interactive comma-separated IDs from 'list' (e.g. 0:42,1:7-9)")
 	fs.BoolVar(&cfg.FromStdin, "from-stdin", false, "Read JSON/NDJSON entries from stdin (no torrent args needed)")
 	fs.BoolVar(&cfg.Flatten, "flatten", false, "Save downloaded files directly in -o using basenames")
-	fs.Float64Var(&cfg.SeedRatio, "seed-ratio", daemon.DefaultSeedRatio, "Target upload ratio in daemon mode (default 2.0; 0 disables or in --standalone)")
-	fs.IntVar(&cfg.SeedTime, "seed-time", daemon.DefaultSeedTime, "Max minutes to seed after completion (default 4320 = 72h; 0 disables unless --seed-ratio is set)")
+	fs.Float64Var(&cfg.SeedRatio, "seed-ratio", daemon.DefaultSeedRatio, "Target upload ratio in daemon mode (default 2.0; 0 disables; 0 in foreground unless set)")
+	fs.IntVar(&cfg.SeedTime, "seed-time", daemon.DefaultSeedTime, "Max minutes to seed in daemon mode (default 4320 = 72h; 0 in foreground unless set)")
 	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Plan selection and emit targets without downloading")
-	fs.BoolVar(&cfg.NoTUI, "no-tui", false, "Use simple line-based terminal picker instead of interactive TUI")
+	if interactive {
+		fs.BoolVar(&cfg.NoTUI, "no-tui", false, "Use simple line-based terminal picker instead of interactive TUI")
+	}
 	fs.BoolVar(&cfg.JSONOutput, "json", false, "Emit structured JSON summary on stdout")
 	fs.BoolVar(&cfg.ProgressJSON, "progress-ndjson", false, "Emit periodic NDJSON progress events to stderr")
 	fs.IntVar(&cfg.MaxFiles, "max-files", 50, "Safety cap on matched files in non-interactive mode (0 disables)")
@@ -290,12 +313,32 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 	fs.IntVar(&cfg.ListenPort, "port", 0, "BitTorrent listen port (0 = random available port)")
 	fs.BoolVar(&cfg.NoUpload, "no-upload", false, "Disable uploading pieces while downloading")
 	fs.BoolVar(&cfg.SkipExisting, "skip-existing", true, "Skip file if destination already exists with exact expected size")
-	fs.StringVar(&cfg.StateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory for auto-handoff")
+	fs.StringVar(&cfg.StateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory for auto-handoff (env: TORRENTPICK_STATE_DIR)")
 	fs.BoolVar(&cfg.Standalone, "standalone", false, "Force direct foreground download without daemon")
-	fs.BoolVar(&cfg.Wait, "wait", false, "Wait for completion when submitting to a running daemon")
+	fs.BoolVar(&cfg.Wait, "wait", false, "Wait for files to finish saving when handing off to a running daemon")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: %s [flags] <file.torrent|dir> [...]\n\nFlags:\n", name)
+		fmt.Fprintf(stderr, "Usage: %s [flags] <file.torrent|dir> [...]\n\n", name)
+		if interactive {
+			fmt.Fprintf(stderr, "Launches the unified interactive TUI (auto-starting the background daemon unless --standalone is set).\n")
+		} else {
+			fmt.Fprintf(stderr, "Downloads selected files non-interactively.\n")
+			fmt.Fprintf(stderr, "Daemon behavior: hands off asynchronously if a daemon is running at --state-dir (add --wait to block),\n")
+			fmt.Fprintf(stderr, "otherwise runs in the foreground with zero seeding unless --seed-ratio or --seed-time is set.\n")
+			fmt.Fprintf(stderr, "Never auto-starts a daemon (run 'torrentpick daemon' first for background seeding).\n")
+		}
+		fmt.Fprintf(stderr, "Note: Place all flags before <file.torrent|dir> arguments.\n\nFlags:\n")
 		fs.PrintDefaults()
+		fmt.Fprintf(stderr, `
+JSON Output:
+  Foreground / --dry-run: {"dry_run", "out_dir", "selected_count", "total_bytes", "elapsed_sec", "groups"}
+  Daemon handoff:         {"id", "state", "out_dir", "percent", "completed_bytes", "total_bytes", "ratio", "torrents", "error"}
+  On error:               {"error", "code"}  (exit 1 runtime · 2 usage · 3 safety cap exceeded)
+
+Examples:
+  torrentpick download --dry-run --json -o ./out --match "climate !demo" ~/torrents/
+  torrentpick list --ndjson -q "Sintel_meta" Sintel.torrent | torrentpick download --from-stdin --json --max-files 5 --max-bytes-gb 0.1 -o ./out
+  torrentpick download --json --wait -o ./out --select "0:1,0:3-5" a.torrent b.torrent
+`)
 	}
 
 	if err := fs.Parse(args); err != nil {
@@ -560,15 +603,15 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	)
 	fs := flag.NewFlagSet("torrentpick daemon", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&cfg.StateDir, "state-dir", daemon.DefaultStateDir(), "Directory for daemon socket, jobs.json, and piece cache")
+	fs.StringVar(&cfg.StateDir, "state-dir", daemon.DefaultStateDir(), "Directory for daemon socket, jobs.json, and piece cache (env: TORRENTPICK_STATE_DIR)")
 	fs.IntVar(&cfg.ListenPort, "port", 0, "BitTorrent listen port (0 = random available port)")
 	fs.IntVar(&cfg.MaxConns, "max-conns", 80, "Max established peer connections per torrent")
 	fs.BoolVar(&cfg.NoUpload, "no-upload", false, "Disable uploading pieces while downloading")
 	fs.StringVar(&cfg.LogLevel, "log-level", "warn", "Daemon log level in daemon.log (off, error, warn, info, debug)")
 	fs.BoolVar(&stopNow, "stop", false, "Gracefully stop a running daemon")
-	fs.BoolVar(&jsonOut, "json", false, "Emit JSON status for --stop")
+	fs.BoolVar(&jsonOut, "json", false, "Emit JSON status for --stop: {\"status\": \"stopped\", \"state_dir\"}")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: torrentpick daemon [flags]\n\nRuns the persistent background BitTorrent daemon over a local Unix socket.\n\nFlags:\n")
+		fmt.Fprintf(stderr, "Usage: torrentpick daemon [flags]\n\nRuns or stops the persistent background BitTorrent daemon over a local Unix socket.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
@@ -623,8 +666,8 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	)
 	fs := flag.NewFlagSet("torrentpick status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&stateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory")
-	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON on stdout")
+	fs.StringVar(&stateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory (env: TORRENTPICK_STATE_DIR)")
+	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON on stdout: {\"daemon\": HealthStatus, \"jobs\": [JobStatus]}")
 	fs.BoolVar(&verbose, "v", false, "Show per-torrent and per-file breakdown")
 	fs.BoolVar(&verbose, "verbose", false, "Show per-torrent and per-file breakdown")
 	fs.BoolVar(&debugOut, "debug", false, "Dump raw torrent peer and wire statistics")
@@ -757,18 +800,18 @@ func runJobAction(action string, args []string, stdout, stderr io.Writer) int {
 	)
 	fs := flag.NewFlagSet("torrentpick "+action, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&stateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory")
+	fs.StringVar(&stateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory (env: TORRENTPICK_STATE_DIR)")
 	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON on stdout")
 	if action == "remove" || action == "cancel" {
 		fs.BoolVar(&completed, "completed", false, "Remove all completed jobs")
 		fs.BoolVar(&all, "all", false, "Cancel and remove all jobs")
 		fs.Usage = func() {
-			fmt.Fprintf(stderr, "Usage: torrentpick remove [flags] <job-id | --completed | --all>\n\nRemoves one or more daemon jobs.\n\nFlags:\n")
+			fmt.Fprintf(stderr, "Usage: torrentpick remove [flags] <job-id | --completed | --all>\n\nRemoves one or more daemon jobs and prunes unreferenced cache.\nNote: Place flags before <job-id> (e.g. 'torrentpick remove --json job-1').\n\nFlags:\n")
 			fs.PrintDefaults()
 		}
 	} else {
 		fs.Usage = func() {
-			fmt.Fprintf(stderr, "Usage: torrentpick %s [flags] <job-id>\n\nFlags:\n", action)
+			fmt.Fprintf(stderr, "Usage: torrentpick %s [flags] <job-id>\n\nNote: Place flags before <job-id> (e.g. 'torrentpick %s --json job-1').\n\nFlags:\n", action, action)
 			fs.PrintDefaults()
 		}
 	}

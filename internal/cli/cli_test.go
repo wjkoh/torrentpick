@@ -129,6 +129,24 @@ func TestCLIRootHelpVersionAndErrors(t *testing.T) {
 	if code != ExitUsage {
 		t.Fatalf("unknown flag expected ExitUsage, got %d", code)
 	}
+
+	// Verify agent-friendly --help metadata across root and subcommands.
+	code, stdout, _ = runCLI([]string{"--help"}, "")
+	if code != ExitOK || !strings.Contains(stdout, "TORRENTPICK_STATE_DIR") || !strings.Contains(stdout, "before positional arguments") {
+		t.Fatalf("root help missing env or flag-order guidance: %s", stdout)
+	}
+	code, _, stderr = runCLI([]string{"list", "--help"}, "")
+	if code != ExitOK || !strings.Contains(stderr, "JSON Output:") || !strings.Contains(stderr, "Examples:") {
+		t.Fatalf("list --help missing schema or examples: %s", stderr)
+	}
+	code, _, stderr = runCLI([]string{"download", "--help"}, "")
+	if code != ExitOK || !strings.Contains(stderr, "Daemon behavior:") || !strings.Contains(stderr, "Examples:") || strings.Contains(stderr, "-no-tui") {
+		t.Fatalf("download --help missing daemon behavior/examples or leaked -no-tui: %s", stderr)
+	}
+	code, _, stderr = runCLI([]string{"pick", "--help"}, "")
+	if code != ExitOK || !strings.Contains(stderr, "-no-tui") {
+		t.Fatalf("pick --help should retain -no-tui: %s", stderr)
+	}
 }
 
 func TestCLIListAndDownloadValidation(t *testing.T) {
