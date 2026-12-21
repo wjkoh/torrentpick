@@ -59,6 +59,19 @@ type downloadFlags struct {
 // Run executes torrentpick with the given arguments and returns a process exit code.
 func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
+		// When run interactively with no arguments and a daemon is running,
+		// reattach straight into the unified TUI transfers view.
+		if isTerminalReader(stdin) {
+			stateDir := daemon.DefaultStateDir()
+			if health, err := daemon.Probe(stateDir); err == nil {
+				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+				defer stop()
+				if err := tui.RunTransfers(ctx, daemon.NewClient(stateDir), health, stdin, stderr); err != nil {
+					return emitErr(stdout, stderr, false, ExitRuntime, err.Error())
+				}
+				return ExitOK
+			}
+		}
 		printRootUsage(stderr, version)
 		return ExitUsage
 	}
@@ -92,12 +105,11 @@ func printRootUsage(w io.Writer, version string) {
 	fmt.Fprintf(w, `torrentpick %s - pure-Go multi-torrent indexer and selective downloader
 
 Usage:
-  torrentpick [flags] <file.torrent|dir> [...]            Unified live split-pane TUI picker
-  torrentpick pick [flags] <file.torrent|dir> [...]       Unified live split-pane TUI picker
+  torrentpick [flags] <file.torrent|dir> [...]            Unified live TUI (search + transfers)
+  torrentpick                                             Reattach unified TUI to running daemon
   torrentpick list [flags] <file.torrent|dir> [...]       Instant bencode file listing and search
   torrentpick download [flags] <file.torrent|dir> [...]   Headless non-interactive selective download
   torrentpick status [--json | -v | --debug]              Inspect daemon jobs, files, or raw swarm state
-  torrentpick watch                                       Live interactive daemon dashboard
   torrentpick pause|resume <job-id> [--json]              Pause or resume a daemon job
   torrentpick remove <job-id|--completed|--all> [--json]  Remove one or more daemon jobs (alias: cancel)
   torrentpick daemon [--stop] [--log-level warn]          Run or stop the background Unix-socket daemon
@@ -106,8 +118,8 @@ Usage:
 Unified Live TUI + Background Daemon:
   - Running 'torrentpick -o ./out ~/torrents/*.torrent' auto-starts a detached daemon.
   - Press TAB or ENTER on a file to start downloading immediately and pin progress on top.
-  - Press ESC, Ctrl+C, or q (when search is empty) to open the quit dialog: press again to
-    detach the UI while transfers continue, or press k (or 'torrentpick daemon --stop') to stop.
+  - Press ESC, Ctrl+C, or q (when search is empty) to detach while transfers keep running.
+  - Run 'torrentpick' with no arguments (or 'torrentpick watch') anytime to reattach.
   - Pass --standalone for direct foreground transfer with persistent <outDir>/.torrentpick-state/.
 
 Agent Pipeline Examples:
@@ -686,7 +698,8 @@ func runWatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	c := daemon.NewClient(stateDir)
-	if _, err := c.Health(); err != nil {
+	health, err := c.Health()
+	if err != nil {
 		return emitErr(stdout, stderr, false, ExitRuntime,
 			fmt.Sprintf("daemon not reachable at %s (start with 'torrentpick daemon')", c.SocketPath()))
 	}
@@ -694,7 +707,7 @@ func runWatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := tui.RunWatch(ctx, c, stdin, stderr); err != nil {
+	if err := tui.RunTransfers(ctx, c, health, stdin, stderr); err != nil {
 		return emitErr(stdout, stderr, false, ExitRuntime, err.Error())
 	}
 	return ExitOK

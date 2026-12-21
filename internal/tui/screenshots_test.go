@@ -197,30 +197,30 @@ func TestRenderScreenshotSVGs(t *testing.T) {
 	health, jobs := demoDaemonJobs(entries)
 	dc := daemon.NewClient(t.TempDir())
 
-	// 1. Live unified split-pane TUI
-	liveModel := newPickerModel(entries, PickerConfig{
+	// 1. Unified borderless live TUI (catalog search + sticky live transfers)
+	liveModel := newAppModel(entries, PickerConfig{
 		OutDir:       "/Users/you/downloads/open-archives",
 		SkipExisting: true,
 	}, dc, health)
-	liveModel.width = 122
-	liveModel.height = 30
+	liveModel.width = 104
+	liveModel.height = 24
 	liveModel.applyDaemonSnapshot(health, jobs)
 	liveModel.cursor = 0
-	liveSVG := renderANSIToSVG("torrentpick -o ~/downloads/open-archives ~/torrents/*.torrent", liveModel.View(), 122)
+	liveSVG := renderANSIToSVG("torrentpick -o ~/downloads/open-archives ~/torrents/*.torrent", liveModel.View(), 104)
 
-	// 2. Centered two-step quit confirmation modal
+	// 2. Centered two-step detach confirmation modal
 	modalModel := liveModel
 	modalModel.confirmQuit = true
-	modalSVG := renderANSIToSVG("torrentpick — Detach UI Confirmation", modalModel.View(), 122)
+	modalSVG := renderANSIToSVG("torrentpick — Detach UI Confirmation", modalModel.View(), 104)
 
-	// 3. Live daemon watch dashboard
-	wm := newWatchModel(dc)
-	wm.width = 114
-	wm.height = 22
-	wm.health = health
-	wm.jobs = jobs
-	wm.showDetails = true
-	watchSVG := renderANSIToSVG("torrentpick watch", wm.View(), 114)
+	// 3. Same unified TUI reattached in transfers-only mode (`torrentpick` with no args)
+	transfersModel := newAppModel(nil, PickerConfig{}, dc, health)
+	transfersModel.width = 104
+	transfersModel.height = 19
+	transfersModel.applyDaemonSnapshot(health, jobs)
+	transfersModel.expandedJob["job-1"] = true
+	transfersModel.cursor = 0
+	watchSVG := renderANSIToSVG("torrentpick", transfersModel.View(), 104)
 
 	for name, content := range map[string]string{
 		"tui-live.svg":       liveSVG,

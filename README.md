@@ -4,29 +4,29 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/wjkoh/torrentpick.svg)](https://pkg.go.dev/github.com/wjkoh/torrentpick)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-`torrentpick` is a pure-Go multi-torrent indexer, live split-pane TUI picker, and background BitTorrent daemon built for selective downloads from terabyte-scale open archives.
+`torrentpick` is a pure-Go multi-torrent indexer, unified borderless TUI, and background BitTorrent daemon built for selective downloads from terabyte-scale open archives.
 
 It ships as a single static binary with zero runtime dependencies. You do not need `aria2c`, `fzf`, Python, or a web UI to pick three datasets out of ten multi-terabyte `.torrent` files.
 
 ## Screenshots
 
-### Unified Live Split-Pane TUI
+### Unified Live TUI
 
-Running `torrentpick -o ./out ~/torrents/*.torrent` auto-starts a detached background daemon. Pressing `TAB` or `ENTER` on any file begins downloading immediately and pins live progress above search results.
+Running `torrentpick -o ./out ~/torrents/*.torrent` auto-starts a detached background daemon. Press `TAB` or `ENTER` on any file to begin downloading immediately and pin live progress above search results.
 
-![torrentpick unified live split-pane TUI](docs/screenshots/tui-live.svg)
+![torrentpick unified live TUI](docs/screenshots/tui-live.svg)
+
+### Reattach to Transfers Anytime
+
+Running `torrentpick` with no arguments (or `torrentpick watch`) reattaches the exact same interface directly to your running daemon, with `Space` or `→` to expand per-file progress on multi-file jobs.
+
+![torrentpick transfers view](docs/screenshots/tui-watch.svg)
 
 ### Two-Step Detach Confirmation
 
 Pressing `ESC`, `Ctrl+C`, or `q` opens a centered confirmation dialog so you never lose track of background transfers or forget how to stop the daemon.
 
 ![torrentpick quit confirmation modal](docs/screenshots/tui-quit-modal.svg)
-
-### Live Daemon Dashboard
-
-Run `torrentpick watch` at any time to inspect per-torrent and per-file transfer progress across all active, paused, and completed daemon jobs.
-
-![torrentpick watch live daemon dashboard](docs/screenshots/tui-watch.svg)
 
 ## Why torrentpick
 
@@ -76,15 +76,15 @@ torrentpick -o ~/downloads/open-archives ~/torrents/*.torrent
 
 - **Search:** Type multiple space-separated keywords for `AND` matching, and prefix any term with `!` to exclude matches.
 - **Download or pause:** Press `TAB` or `ENTER` on a file to start downloading immediately, pause an active transfer, or resume a paused job.
-- **Manage transfers:** Press `Ctrl+D` to cancel a pinned job, `Ctrl+S` to cycle sort order, `Ctrl+U` to clear search, and `Ctrl+K` to remove completed jobs.
-- **Detach safely:** Press `ESC`, `Ctrl+C`, or `q` twice to close the UI while transfers continue in the background, or press `k` in the modal to stop the daemon immediately.
+- **Manage transfers:** Press `→` to expand per-file progress on multi-file jobs, `Ctrl+D` to remove a job, `Ctrl+S` to cycle sort order, `Ctrl+U` to clear search, and `Ctrl+K` to clean completed transfers.
+- **Detach safely:** Press `ESC`, `Ctrl+C`, or `q` twice to close the UI while transfers continue in the background, or press `k` in the modal to stop the daemon immediately. Run `torrentpick` with no arguments anytime to reattach.
 - **Standalone foreground mode:** Add `--standalone` to run without a daemon while keeping persistent piece resume inside `<outDir>/.torrentpick-state/`.
 
 ### Daemon Management
 
 ```sh
-# Monitor all daemon jobs in a live dashboard
-torrentpick watch
+# Reattach the unified TUI directly to the running daemon (alias: torrentpick watch)
+torrentpick
 
 # Inspect jobs, per-file progress, or raw peer/piece diagnostics
 torrentpick status
@@ -126,11 +126,11 @@ torrentpick download --json --wait -o ./out --select "0:1,0:3-5,1:1" a.torrent b
 
 | Command | Purpose |
 | :--- | :--- |
-| **pick** | Default interactive split-pane TUI picker with live daemon integration |
+| **pick** | Default unified live TUI with multi-torrent search and sticky transfers |
 | **list** | Instant bencode file listing with `-q`, `--regex`, `--sort`, `--limit`, `--json`, and `--ndjson` |
 | **download** | Strictly headless selective download via `--select`, `--match`, `--match-regex`, or `--from-stdin` |
 | **status** | Print daemon health and job summaries with `--json`, `-v`, or `--debug` |
-| **watch** | Interactive Bubble Tea dashboard for active, paused, and completed daemon jobs |
+| **watch** | Alias for running `torrentpick` with no arguments to reattach to daemon transfers |
 | **pause / resume** | Pause or resume a daemon job by ID with optional `--json` output |
 | **remove / cancel** | Remove a single job by ID, `--completed`, or `--all` |
 | **daemon** | Run the Unix-socket daemon foreground process or stop it via `--stop` |
