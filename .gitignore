@@ -1,0 +1,9 @@
+/torrentpick
+/dist/
+.direnv/
+result
+result-*
+*.test
+*.out
+.DS_Store
+._*

@@ -1,0 +1,58 @@
+version: '3'
+
+tasks:
+  fmt:
+    desc: Format all Go source files
+    cmds:
+      - gofmt -s -w .
+
+  vet:
+    desc: Run go vet across all packages
+    cmds:
+      - go vet ./...
+
+  test:
+    desc: Run unit, TUI, localhost-swarm integration, and E2E binary tests with race detector
+    cmds:
+      - go test -race -count=1 ./...
+
+  test:live:
+    desc: Run full test suite including opt-in live WAN archive.org selective download test
+    cmds:
+      - TORRENTPICK_LIVE_TEST=1 CGO_ENABLED=0 go test -v -count=1 -timeout 120s ./...
+
+  build:
+    desc: Build static CGO_ENABLED=0 binary
+    cmds:
+      - CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o ./torrentpick ./cmd/torrentpick
+
+  install:
+    desc: Install static torrentpick binary into ~/.local/bin
+    cmds:
+      - mkdir -p "$HOME/.local/bin"
+      - CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.1.0" -o "$HOME/.local/bin/torrentpick" ./cmd/torrentpick
+
+  check:go:
+    desc: Format check, vet, and race-enabled tests
+    cmds:
+      - |
+        unformatted=$(gofmt -s -l .)
+        if [ -n "$unformatted" ]; then
+          echo "Unformatted files:"
+          echo "$unformatted"
+          exit 1
+        fi
+      - go vet ./...
+      - go test -race -count=1 ./...
+
+  check:nix:
+    desc: Validate flake.nix and pinned Go vendorHash
+    cmds:
+      - nix flake check --no-build
+      - nix build --no-link
+
+  check:all:
+    desc: Run all Go and Nix verification checks
+    cmds:
+      - task: check:go
+      - task: check:nix
