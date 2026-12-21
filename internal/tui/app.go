@@ -29,6 +29,7 @@ type PickerConfig struct {
 	OutDir       string
 	Flatten      bool
 	SeedTime     int
+	SeedRatio    float64
 	SkipExisting bool
 }
 
@@ -94,6 +95,7 @@ type appModel struct {
 	outDir       string
 	flatten      bool
 	seedTime     int
+	seedRatio    float64
 	skipExisting bool
 	sortBy       sortMode
 
@@ -140,6 +142,7 @@ func newAppModel(entries []index.Entry, cfg PickerConfig, dc *daemon.Client, ini
 		outDir:       cfg.OutDir,
 		flatten:      cfg.Flatten,
 		seedTime:     cfg.SeedTime,
+		seedRatio:    cfg.SeedRatio,
 		skipExisting: cfg.SkipExisting,
 		liveMode:     dc != nil,
 		dc:           dc,
@@ -370,13 +373,17 @@ func (m *appModel) selectedTotalBytes() int64 {
 	return total
 }
 
-func (m appModel) liveStats() (activeCount, doneCount, pausedCount, totalPeers int, totalDown, totalUp float64) {
+func (m appModel) liveStats() (downloadingCount, seedingCount, doneCount, pausedCount, totalPeers int, totalDown, totalUp float64) {
 	for _, j := range m.jobs {
 		switch j.State {
-		case daemon.JobDownloading, daemon.JobSeeding:
-			activeCount++
+		case daemon.JobDownloading:
+			downloadingCount++
 			totalPeers += j.ActivePeers
 			totalDown += j.RateBytesPerS
+			totalUp += j.UploadRateBPS
+		case daemon.JobSeeding:
+			seedingCount++
+			totalPeers += j.ActivePeers
 			totalUp += j.UploadRateBPS
 		case daemon.JobCompleted:
 			doneCount++
@@ -516,6 +523,7 @@ func (m *appModel) liveStartEntry(e index.Entry) tea.Cmd {
 		OutDir:       m.outDir,
 		Flatten:      m.flatten,
 		SeedTime:     m.seedTime,
+		SeedRatio:    m.seedRatio,
 		SkipExisting: m.skipExisting,
 		Groups:       index.GroupSelected([]index.Entry{e}),
 	}
@@ -844,6 +852,7 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					OutDir:       m.outDir,
 					Flatten:      m.flatten,
 					SeedTime:     m.seedTime,
+					SeedRatio:    m.seedRatio,
 					SkipExisting: m.skipExisting,
 					Groups:       index.GroupSelected(picked),
 				}
@@ -975,14 +984,26 @@ func (m appModel) View() string {
 	leftHdr := styleBrand.Render("torrentpick")
 	var rightHdr string
 	if m.liveMode {
-		active, done, paused, peers, down, up := m.liveStats()
+		downloading, seeding, done, paused, peers, down, up := m.liveStats()
 		parts := []string{}
-		if active > 0 {
-			ratePart := fmt.Sprintf("↓ %s/s", index.FormatBytes(int64(down)))
-			if up > 0 {
-				ratePart += fmt.Sprintf(" ↑ %s/s", index.FormatBytes(int64(up)))
+		if downloading > 0 || seeding > 0 {
+			rateParts := []string{}
+			if downloading > 0 {
+				rateParts = append(rateParts, fmt.Sprintf("↓ %s/s", index.FormatBytes(int64(down))))
 			}
-			parts = append(parts, ratePart, fmt.Sprintf("%d peers", peers), fmt.Sprintf("%d active", active))
+			if up > 0 || seeding > 0 {
+				rateParts = append(rateParts, fmt.Sprintf("↑ %s/s", index.FormatBytes(int64(up))))
+			}
+			if len(rateParts) > 0 {
+				parts = append(parts, strings.Join(rateParts, " "))
+			}
+			parts = append(parts, fmt.Sprintf("%d peers", peers))
+			if downloading > 0 {
+				parts = append(parts, fmt.Sprintf("%d downloading", downloading))
+			}
+			if seeding > 0 {
+				parts = append(parts, fmt.Sprintf("%d seeding", seeding))
+			}
 		}
 		if paused > 0 {
 			parts = append(parts, fmt.Sprintf("%d paused", paused))
@@ -1052,12 +1073,12 @@ func (m appModel) View() string {
 }
 
 func (m appModel) renderQuitModal(w, h int) string {
-	active, done, paused, _, _, _ := m.liveStats()
+	downloading, seeding, done, paused, _, _, _ := m.liveStats()
 	dialogW := min(max(50, w-12), 74)
 	titleLine := styleCheckPause.Render("Detach from torrentpick?")
 	bodyLine := styleFileHi.Render(fmt.Sprintf(
-		"Background transfers continue uninterrupted in the daemon\n(%d active · %d paused · %d done).",
-		active, paused, done,
+		"Background transfers continue uninterrupted in the daemon\n(%d downloading · %d seeding · %d paused · %d done).",
+		downloading, seeding, paused, done,
 	))
 	actions := strings.Join([]string{
 		fmt.Sprintf("  %s  Detach UI (daemon keeps running)", styleKey.Render("ESC / Ctrl+C / q")),
@@ -1223,9 +1244,12 @@ func (m appModel) renderTransferRow(j daemon.JobStatus, active bool, contentW in
 	switch j.State {
 	case daemon.JobCompleted:
 		badgeStyled, badgePlainW = styleCheckDone.Render("[✓]"), 3
-	case daemon.JobDownloading, daemon.JobSeeding:
+	case daemon.JobDownloading:
 		txt := fmt.Sprintf("[↓%3.0f%%]", j.Percent)
 		badgeStyled, badgePlainW = styleCheckDown.Render(txt), lipgloss.Width(txt)
+	case daemon.JobSeeding:
+		txt := fmt.Sprintf("[↑%.1fx]", j.Ratio)
+		badgeStyled, badgePlainW = styleCheckDone.Render(txt), lipgloss.Width(txt)
 	case daemon.JobPaused:
 		txt := fmt.Sprintf("[⏸%3.0f%%]", j.Percent)
 		badgeStyled, badgePlainW = styleCheckPause.Render(txt), lipgloss.Width(txt)
@@ -1256,7 +1280,7 @@ func (m appModel) renderTransferRow(j daemon.JobStatus, active bool, contentW in
 	out := []string{line1}
 
 	switch j.State {
-	case daemon.JobDownloading, daemon.JobSeeding:
+	case daemon.JobDownloading:
 		bar := renderProgressBar(j.Percent, 14)
 		stats := fmt.Sprintf("  %s/%s · ↓ %s/s · %d peers",
 			index.FormatBytes(j.CompletedBytes),
@@ -1269,6 +1293,22 @@ func (m appModel) renderTransferRow(j daemon.JobStatus, active bool, contentW in
 		}
 		statsBudget := max(10, contentW-prefixW-14)
 		l2 := indent + bar + styleMuted.Render(truncateRight(stats, statsBudget))
+		if active {
+			l2 = styleRowBg.Width(contentW).Render(l2)
+		}
+		out = append(out, l2)
+
+	case daemon.JobSeeding:
+		targetPart := fmt.Sprintf("%.2fx", j.Ratio)
+		if j.SeedRatio > 0 {
+			targetPart = fmt.Sprintf("%.2fx / %.1fx", j.Ratio, j.SeedRatio)
+		}
+		stats := fmt.Sprintf(" · %s · ↑ %s/s · %d peers", targetPart, index.FormatBytes(int64(j.UploadRateBPS)), j.ActivePeers)
+		if j.SeedTime > 0 {
+			rem := max(0, int64(j.SeedTime)*60-j.SeedElapsedSec)
+			stats += fmt.Sprintf(" · %s left", formatDurationShort(time.Duration(rem)*time.Second))
+		}
+		l2 := indent + styleCheckDone.Render("saved · seeding") + styleMuted.Render(truncateRight(stats, max(10, contentW-prefixW-15)))
 		if active {
 			l2 = styleRowBg.Width(contentW).Render(l2)
 		}
@@ -1436,13 +1476,34 @@ func wrapText(s string, firstWidth, contWidth int) []string {
 	return out
 }
 
+func formatDurationShort(d time.Duration) string {
+	if d <= 0 {
+		return "0m"
+	}
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	if h >= 24 {
+		days := h / 24
+		remH := h % 24
+		if remH == 0 {
+			return fmt.Sprintf("%dd", days)
+		}
+		return fmt.Sprintf("%dd%dh", days, remH)
+	}
+	if h > 0 {
+		return fmt.Sprintf("%dh%dm", h, m)
+	}
+	return fmt.Sprintf("%dm", max(1, m))
+}
+
 func printDetachSummary(stderr io.Writer, m appModel) {
 	if m.stopDaemonOnEnd {
 		fmt.Fprintf(stderr, "Stopped torrentpick daemon and closed UI.\n")
 		return
 	}
-	active, done, paused, _, _, _ := m.liveStats()
-	fmt.Fprintf(stderr, "Detached from torrentpick daemon (%d active, %d paused, %d done).\n", active, paused, done)
+	downloading, seeding, done, paused, _, _, _ := m.liveStats()
+	fmt.Fprintf(stderr, "Detached from torrentpick daemon (%d downloading, %d seeding, %d paused, %d done).\n",
+		downloading, seeding, paused, done)
 	fmt.Fprintf(stderr, "Background transfers continue running.\n")
 	fmt.Fprintf(stderr, "  Reattach UI:   torrentpick\n")
 	fmt.Fprintf(stderr, "  Check status:  torrentpick status\n")

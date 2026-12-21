@@ -32,7 +32,7 @@ Pressing `ESC`, `Ctrl+C`, or `q` prompts once so background downloads continue u
 
 - **Zero external dependencies:** Pure Go powered by `github.com/anacrolix/torrent` and Bubble Tea. No `aria2c`, `fzf`, Python, or web UI.
 - **Instant multi-torrent search:** Parses `.torrent` bencode metadata concurrently across all CPU cores with multi-word `AND` and `!exclude` filtering.
-- **Background daemon with automatic cleanup:** Persists piece-level resume in `bbolt`, survives terminal or SSH disconnects, and prunes completed torrent caches automatically.
+- **Good-citizen seeding by default:** Extracts verified files to `-o` immediately, then seeds in the background daemon until `2.0x` upload ratio or `72 hours` (whichever comes first) before pruning temporary cache automatically. Pass `--seed-ratio 0` to disable, and `--standalone` stays at `0` so scripts exit immediately.
 - **Built for terabyte archives:** Raises `RLIMIT_NOFILE` on Unix systems and clears oversized BEP-9 `metadata_size` handshakes above 16 MiB so massive swarms stay connected.
 - **Agent-first CLI contract:** Structured `--json` and `--ndjson` streams, stdin pipelines, `--dry-run` previews, deterministic exit codes, and `--max-files` / `--max-bytes-gb` safety caps.
 
@@ -115,7 +115,8 @@ torrentpick download --json --wait -o ./out --select "0:1,0:3-5,1:1" a.torrent b
 | **`-o`, `--out`** | `./downloads` | Destination directory for downloaded files |
 | **`-q`, `--query`** | `""` | Search filter using multi-word `AND` and `!exclude` |
 | **`--flatten`** | `false` | Write files directly in `-o` using basenames |
-| **`--seed-time`** | `0` | Minutes to keep seeding after completion |
+| **`--seed-ratio`** | `2.0` (`0` in `--standalone`) | Target upload ratio in daemon mode (`0` disables seeding) |
+| **`--seed-time`** | `4320` (`72h`) | Max minutes to seed after completion (`0` disables unless `--seed-ratio` is set) |
 | **`--skip-existing`** | `true` | Skip files already on disk with exact expected size |
 | **`--standalone`** | `false` | Force foreground transfer without the daemon |
 | **`--dry-run`** | `false` | Emit planned targets without downloading |

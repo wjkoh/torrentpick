@@ -40,11 +40,19 @@ const (
 	JobFailed      JobState = "failed"
 )
 
+// Default good-citizen seeding targets for background daemon transfers:
+// seed until 2.0x upload ratio OR 72 hours (4320 minutes), whichever comes first.
+const (
+	DefaultSeedRatio = 2.0
+	DefaultSeedTime  = 4320
+)
+
 // SubmitJobRequest is the JSON payload accepted by POST /v1/jobs.
 type SubmitJobRequest struct {
 	OutDir       string        `json:"out_dir"`
 	Flatten      bool          `json:"flatten"`
 	SeedTime     int           `json:"seed_time"`
+	SeedRatio    float64       `json:"seed_ratio,omitempty"`
 	SkipExisting bool          `json:"skip_existing"`
 	Groups       []index.Group `json:"groups"`
 }
@@ -85,12 +93,16 @@ type JobStatus struct {
 	OutDir           string            `json:"out_dir"`
 	Flatten          bool              `json:"flatten"`
 	SeedTime         int               `json:"seed_time"`
+	SeedRatio        float64           `json:"seed_ratio,omitempty"`
 	SkipExisting     bool              `json:"skip_existing"`
 	Groups           []index.Group     `json:"groups"`
 	Torrents         []TorrentProgress `json:"torrents,omitempty"`
 	SelectedCount    int               `json:"selected_count"`
 	CompletedBytes   int64             `json:"completed_bytes"`
 	TotalBytes       int64             `json:"total_bytes"`
+	UploadedBytes    int64             `json:"uploaded_bytes,omitempty"`
+	Ratio            float64           `json:"ratio,omitempty"`
+	SeedElapsedSec   int64             `json:"seed_elapsed_sec,omitempty"`
 	Percent          float64           `json:"percent"`
 	RateBytesPerS    float64           `json:"rate_bps"`
 	UploadRateBPS    float64           `json:"upload_rate_bps"`
@@ -623,6 +635,7 @@ func (d *Daemon) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		OutDir:        outDir,
 		Flatten:       req.Flatten,
 		SeedTime:      req.SeedTime,
+		SeedRatio:     req.SeedRatio,
 		SkipExisting:  req.SkipExisting,
 		Groups:        req.Groups,
 		SelectedCount: selectedCount,
@@ -886,10 +899,15 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 		cacheName   string
 		hash        metainfo.Hash
 		tor         *torrent.Torrent
+		startUp     int64
 		targets     []*fileRef
 		pending     []*fileRef
 		rates       *engine.RateTracker
 	}
+
+	wantsSeeding := !d.cfg.NoUpload && (st.SeedTime > 0 || st.SeedRatio > 0)
+	baseUploaded := st.UploadedBytes
+	baseSeedSec := st.SeedElapsedSec
 
 	var handles []*torHandle
 	completedCleanly := false
@@ -940,7 +958,7 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 
 		// Fast path: if every selected file in this group already exists on disk with
 		// exact expected size and no seeding is requested, avoid adding the torrent.
-		if st.SkipExisting && st.SeedTime <= 0 {
+		if st.SkipExisting && !wantsSeeding {
 			allSkipped := true
 			skipTargets := make([]*fileRef, 0, len(g.Indices))
 			for _, idx := range g.Indices {
@@ -987,6 +1005,7 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 		d.torRefs[hash]++
 		d.mu.Unlock()
 
+		initStats := t.Stats()
 		h := &torHandle{
 			groupIdx:    gi,
 			torrentPath: g.TorrentPath,
@@ -994,6 +1013,7 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 			cacheName:   info.Name,
 			hash:        hash,
 			tor:         t,
+			startUp:     initStats.BytesWrittenData.Int64(),
 			rates:       engine.NewRateTracker(5 * time.Second),
 		}
 		handles = append(handles, h)
@@ -1048,14 +1068,19 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 		}
 	}
 
-	buildTelemetry := func(now time.Time) (completed int64, downRate, upRate float64, peers, seeders int, torProgs []TorrentProgress, allDone bool) {
+	buildTelemetry := func(now time.Time) (completed, uploaded int64, downRate, upRate float64, peers, seeders int, torProgs []TorrentProgress, allDone bool) {
 		allDone = true
+		uploaded = baseUploaded
 		torProgs = make([]TorrentProgress, 0, len(handles))
 		for _, h := range handles {
 			var tdRate, tuRate float64
 			var activePeers, connSeeders, pendingPeers, totalPeers, sharedJobs int
 			if h.tor != nil {
 				tStats := h.tor.Stats()
+				upDelta := tStats.BytesWrittenData.Int64() - h.startUp
+				if upDelta > 0 {
+					uploaded += upDelta
+				}
 				tdRate, tuRate = h.rates.Record(now, tStats.BytesReadUsefulData.Int64(), tStats.BytesWrittenData.Int64())
 				downRate += tdRate
 				upRate += tuRate
@@ -1080,9 +1105,7 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 					fc = flen
 				} else {
 					fc = ft.file.BytesCompleted()
-					if fc < flen {
-						allDone = false
-					}
+					allDone = false
 				}
 				if !ft.skip {
 					torComp += fc
@@ -1128,11 +1151,15 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 	}
 
 	now := time.Now()
-	initComp, _, _, initPeers, initSeeds, initProgs, _ := buildTelemetry(now)
+	initComp, initUp, _, _, initPeers, initSeeds, initProgs, _ := buildTelemetry(now)
 	d.mu.Lock()
 	if cur, exists := d.jobs[id]; exists {
 		cur.status.TotalBytes = totalBytes
 		cur.status.CompletedBytes = initComp
+		cur.status.UploadedBytes = initUp
+		if totalBytes > 0 {
+			cur.status.Ratio = float64(initUp) / float64(totalBytes)
+		}
 		cur.status.ActivePeers = initPeers
 		cur.status.ConnectedSeeders = initSeeds
 		cur.status.Torrents = initProgs
@@ -1163,15 +1190,19 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 			}
 
 			tickNow := time.Now()
-			completed, downRate, upRate, peers, seeders, torProgs, allDone := buildTelemetry(tickNow)
+			completed, uploaded, downRate, upRate, peers, seeders, torProgs, allDone := buildTelemetry(tickNow)
 			pct := 100.0
+			var ratio float64
 			if totalBytes > 0 {
 				pct = (float64(completed) / float64(totalBytes)) * 100.0
+				ratio = float64(uploaded) / float64(totalBytes)
 			}
 
 			d.mu.Lock()
 			if cur, exists := d.jobs[id]; exists && cur.status.State == JobDownloading {
 				cur.status.CompletedBytes = completed
+				cur.status.UploadedBytes = uploaded
+				cur.status.Ratio = ratio
 				cur.status.Percent = pct
 				cur.status.RateBytesPerS = downRate
 				cur.status.UploadRateBPS = upRate
@@ -1195,7 +1226,14 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 	}
 
 	finalNow := time.Now()
-	_, _, _, _, _, finalProgs, _ := buildTelemetry(finalNow)
+	_, finalUp, _, _, _, _, finalProgs, _ := buildTelemetry(finalNow)
+	var finalRatio float64
+	if totalBytes > 0 {
+		finalRatio = float64(finalUp) / float64(totalBytes)
+	}
+	shouldSeed := wantsSeeding && pendingCount > 0 &&
+		!(st.SeedRatio > 0 && finalRatio >= st.SeedRatio) &&
+		!(st.SeedTime > 0 && baseSeedSec >= int64(st.SeedTime)*60)
 
 	d.mu.Lock()
 	if cur, exists := d.jobs[id]; exists {
@@ -1208,9 +1246,11 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 		}
 		cur.status.Torrents = finalProgs
 		cur.status.CompletedBytes = totalBytes
+		cur.status.UploadedBytes = finalUp
+		cur.status.Ratio = finalRatio
 		cur.status.Percent = 100
 		cur.status.RateBytesPerS = 0
-		if st.SeedTime > 0 && pendingCount > 0 {
+		if shouldSeed {
 			cur.status.State = JobSeeding
 		} else {
 			cur.status.State = JobCompleted
@@ -1223,26 +1263,63 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 	}
 	d.mu.Unlock()
 
-	if st.SeedTime > 0 && pendingCount > 0 {
-		d.logger.Info("job_seeding", "job_id", id, "minutes", st.SeedTime)
-		timer := time.NewTimer(time.Duration(st.SeedTime) * time.Minute)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return
+	if shouldSeed {
+		d.logger.Info("job_seeding", "job_id", id, "target_ratio", st.SeedRatio, "max_minutes", st.SeedTime)
+		seedStart := time.Now()
+		lastSave := seedStart
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case tickNow := <-ticker.C:
+				_, uploaded, _, upRate, peers, seeders, torProgs, _ := buildTelemetry(tickNow)
+				var ratio float64
+				if totalBytes > 0 {
+					ratio = float64(uploaded) / float64(totalBytes)
+				}
+				elapsedSec := baseSeedSec + int64(tickNow.Sub(seedStart).Seconds())
+
+				reachedRatio := st.SeedRatio > 0 && ratio >= st.SeedRatio
+				reachedTime := st.SeedTime > 0 && elapsedSec >= int64(st.SeedTime)*60
+
+				d.mu.Lock()
+				if cur, exists := d.jobs[id]; exists && cur.status.State == JobSeeding {
+					cur.status.UploadedBytes = uploaded
+					cur.status.Ratio = ratio
+					cur.status.SeedElapsedSec = elapsedSec
+					cur.status.UploadRateBPS = upRate
+					cur.status.ActivePeers = peers
+					cur.status.ConnectedSeeders = seeders
+					cur.status.Torrents = torProgs
+					cur.status.UpdatedAt = tickNow
+					if reachedRatio || reachedTime {
+						cur.status.State = JobCompleted
+						cur.status.UploadRateBPS = 0
+						cur.status.ActivePeers = 0
+						cur.status.ConnectedSeeders = 0
+						_ = d.saveLedgerLocked()
+					} else if tickNow.Sub(lastSave) >= 15*time.Second {
+						_ = d.saveLedgerLocked()
+						lastSave = tickNow
+					}
+				}
+				d.mu.Unlock()
+
+				if reachedRatio {
+					d.logger.Info("job_seed_ratio_reached", "job_id", id, "ratio", ratio, "target_ratio", st.SeedRatio)
+					goto seedFinished
+				}
+				if reachedTime {
+					d.logger.Info("job_seed_time_reached", "job_id", id, "elapsed_sec", elapsedSec, "max_minutes", st.SeedTime)
+					goto seedFinished
+				}
+			}
 		}
-		d.mu.Lock()
-		if cur, exists := d.jobs[id]; exists && cur.status.State == JobSeeding {
-			cur.status.State = JobCompleted
-			cur.status.UploadRateBPS = 0
-			cur.status.ActivePeers = 0
-			cur.status.ConnectedSeeders = 0
-			cur.status.UpdatedAt = time.Now()
-			_ = d.saveLedgerLocked()
-		}
-		d.mu.Unlock()
 	}
+seedFinished:
 	completedCleanly = true
 	d.logger.Info("job_completed", "job_id", id, "bytes", totalBytes)
 }

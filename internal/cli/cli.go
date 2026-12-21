@@ -41,6 +41,7 @@ type downloadFlags struct {
 	FromStdin    bool
 	Flatten      bool
 	SeedTime     int
+	SeedRatio    float64
 	DryRun       bool
 	NoTUI        bool
 	JSONOutput   bool
@@ -120,12 +121,13 @@ Headless / AI-Agent Automation:
   torrentpick download [flags] <torrent|dir> ...      Non-interactive download (--select / --match / --from-stdin)
 
 Common Flags:
-  -o, --out <dir>       Destination directory (default "./downloads")
-  -q, --query <text>    Search filter (multi-word AND, !exclude)
-      --flatten         Save files directly in -o without nested folders
-      --seed-time <m>   Minutes to seed after completion (default 0)
-      --standalone      Foreground download without background daemon
-  -V, --version         Print version
+  -o, --out <dir>          Destination directory (default "./downloads")
+  -q, --query <text>       Search filter (multi-word AND, !exclude)
+      --flatten            Save files directly in -o without nested folders
+      --seed-ratio <x>     Upload ratio target in daemon mode (default 2.0; 0 disables)
+      --seed-time <m>      Max seeding minutes in daemon mode (default 4320 = 72h)
+      --standalone         Foreground download without daemon (defaults to no seeding)
+  -V, --version            Print version
 
 Exit Codes:  0 ok  ·  1 runtime error  ·  2 usage error  ·  3 safety cap exceeded
 Run 'torrentpick <command> --help' for all subcommand flags.
@@ -269,7 +271,8 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 	fs.StringVar(&cfg.SelectIDs, "select", "", "Non-interactive comma-separated IDs from 'list' (e.g. 0:42,1:7-9)")
 	fs.BoolVar(&cfg.FromStdin, "from-stdin", false, "Read JSON/NDJSON entries from stdin (no torrent args needed)")
 	fs.BoolVar(&cfg.Flatten, "flatten", false, "Save downloaded files directly in -o using basenames")
-	fs.IntVar(&cfg.SeedTime, "seed-time", 0, "Minutes to keep seeding after completion (0 stops immediately)")
+	fs.Float64Var(&cfg.SeedRatio, "seed-ratio", daemon.DefaultSeedRatio, "Target upload ratio in daemon mode (default 2.0; 0 disables or in --standalone)")
+	fs.IntVar(&cfg.SeedTime, "seed-time", daemon.DefaultSeedTime, "Max minutes to seed after completion (default 4320 = 72h; 0 disables unless --seed-ratio is set)")
 	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Plan selection and emit targets without downloading")
 	fs.BoolVar(&cfg.NoTUI, "no-tui", false, "Use simple line-based terminal picker instead of split-pane TUI")
 	fs.BoolVar(&cfg.JSONOutput, "json", false, "Emit structured JSON summary on stdout")
@@ -294,6 +297,18 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 		}
 		return ExitUsage
 	}
+
+	seedRatioSet := false
+	seedTimeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "seed-ratio":
+			seedRatioSet = true
+		case "seed-time":
+			seedTimeSet = true
+		}
+	})
+	resolveSeedingFlags(&cfg, seedRatioSet, seedTimeSet)
 
 	nonInteractive := !interactive || cfg.FromStdin || cfg.SelectIDs != "" || cfg.Match != "" || cfg.MatchRegex != ""
 
@@ -364,6 +379,7 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 					OutDir:       cfg.OutDir,
 					Flatten:      cfg.Flatten,
 					SeedTime:     cfg.SeedTime,
+					SeedRatio:    cfg.SeedRatio,
 					SkipExisting: cfg.SkipExisting,
 				}
 				if err := tui.RunLivePicker(ctx, entries, pickerCfg, dc, health, stdin, stderr); err != nil {
@@ -457,6 +473,7 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 				OutDir:       outDir,
 				Flatten:      cfg.Flatten,
 				SeedTime:     cfg.SeedTime,
+				SeedRatio:    cfg.SeedRatio,
 				SkipExisting: cfg.SkipExisting,
 				Groups:       groups,
 			})
@@ -496,6 +513,7 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 	if err := engine.ExecuteDownloads(ctx, outDir, groups, engine.Options{
 		Flatten:      cfg.Flatten,
 		SeedTime:     cfg.SeedTime,
+		SeedRatio:    cfg.SeedRatio,
 		MaxConns:     cfg.MaxConns,
 		ListenPort:   cfg.ListenPort,
 		NoUpload:     cfg.NoUpload,
@@ -637,15 +655,19 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "No jobs queued.\n")
 		return ExitOK
 	}
-	fmt.Fprintf(stdout, "%-8s %-12s %7s %-21s %-11s %-11s %-12s %s\n",
-		"ID", "STATE", "PROG", "BYTES", "DOWN", "UP", "PEERS(SEED)", "OUT DIR")
+	fmt.Fprintf(stdout, "%-8s %-12s %7s %-21s %-11s %-11s %-9s %-12s %s\n",
+		"ID", "STATE", "PROG", "BYTES", "DOWN", "UP", "RATIO", "PEERS(SEED)", "OUT DIR")
 	for _, j := range jobs {
 		bytesStr := fmt.Sprintf("%s/%s", index.FormatBytes(j.CompletedBytes), index.FormatBytes(j.TotalBytes))
 		downStr := index.FormatBytes(int64(j.RateBytesPerS)) + "/s"
 		upStr := index.FormatBytes(int64(j.UploadRateBPS)) + "/s"
+		ratioStr := fmt.Sprintf("%.2fx", j.Ratio)
+		if j.SeedRatio > 0 {
+			ratioStr = fmt.Sprintf("%.2f/%.1f", j.Ratio, j.SeedRatio)
+		}
 		peersStr := fmt.Sprintf("%d (%d)", j.ActivePeers, j.ConnectedSeeders)
-		fmt.Fprintf(stdout, "%-8s %-12s %6.1f%% %-21s %-11s %-11s %-12s %s\n",
-			j.ID, j.State, j.Percent, bytesStr, downStr, upStr, peersStr, j.OutDir)
+		fmt.Fprintf(stdout, "%-8s %-12s %6.1f%% %-21s %-11s %-11s %-9s %-12s %s\n",
+			j.ID, j.State, j.Percent, bytesStr, downStr, upStr, ratioStr, peersStr, j.OutDir)
 		if j.Error != "" {
 			fmt.Fprintf(stdout, "         error: %s\n", j.Error)
 		}
@@ -822,7 +844,7 @@ func waitForDaemonJob(ctx context.Context, c *daemon.Client, id string, cfg down
 		}
 
 		switch st.State {
-		case daemon.JobCompleted:
+		case daemon.JobCompleted, daemon.JobSeeding:
 			if !cfg.JSONOutput && progressEnc == nil {
 				fmt.Fprintf(stderr, "\n")
 			}
@@ -936,6 +958,35 @@ func pickLineMode(entries []index.Entry, initialQuery string, stdin io.Reader, s
 				}
 			}
 		}
+	}
+}
+
+func resolveSeedingFlags(cfg *downloadFlags, seedRatioSet, seedTimeSet bool) {
+	if cfg.NoUpload {
+		cfg.SeedRatio = 0
+		cfg.SeedTime = 0
+		return
+	}
+	// Standalone foreground transfers exit immediately once saved unless the user
+	// explicitly asks to seed with --seed-ratio or --seed-time.
+	if cfg.Standalone {
+		if !seedRatioSet {
+			cfg.SeedRatio = 0
+		}
+		if !seedTimeSet {
+			cfg.SeedTime = 0
+		}
+		return
+	}
+	// In daemon mode:
+	// - neither flag passed -> healthy defaults (2.0x ratio OR 72h, whichever comes first).
+	// - explicit --seed-ratio 0 (without --seed-time) -> disable seeding.
+	// - explicit --seed-time 0 (without --seed-ratio) -> disable seeding.
+	// - explicit --seed-time N > 0 (without --seed-ratio) -> seed for N minutes only.
+	if seedRatioSet && !seedTimeSet && cfg.SeedRatio <= 0 {
+		cfg.SeedTime = 0
+	} else if seedTimeSet && !seedRatioSet {
+		cfg.SeedRatio = 0
 	}
 }
 

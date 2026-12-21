@@ -197,7 +197,8 @@ func TestE2EDaemonSubcommands(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Submit job with --wait --json (auto-handoffs to running daemon!).
+	// Submit job with --wait --json (auto-handoffs to running daemon with default 2.0x/72h seeding).
+	// --wait returns as soon as the file is verified and saved (entering 'seeding' state).
 	code, jobOut, errOut := runBin(t, bin, stateDir, "",
 		"download", "--json", "--wait", "--state-dir", stateDir,
 		"-o", outDir, "--select", "1:1", swarm.TorrentDir)
@@ -205,11 +206,26 @@ func TestE2EDaemonSubcommands(t *testing.T) {
 		t.Fatalf("daemon download --wait failed code=%d out=%s err=%s", code, jobOut, errOut)
 	}
 	var job daemon.JobStatus
-	if err := json.Unmarshal([]byte(jobOut), &job); err != nil || job.State != daemon.JobCompleted {
-		t.Fatalf("expected completed daemon job JSON, got: %s", jobOut)
+	if err := json.Unmarshal([]byte(jobOut), &job); err != nil || (job.State != daemon.JobSeeding && job.State != daemon.JobCompleted) {
+		t.Fatalf("expected seeding or completed daemon job JSON, got: %s", jobOut)
+	}
+	if job.SeedRatio != daemon.DefaultSeedRatio || job.SeedTime != daemon.DefaultSeedTime {
+		t.Fatalf("expected healthy default seed targets (2.0x / 4320m), got ratio=%v time=%v", job.SeedRatio, job.SeedTime)
 	}
 	if got := testutil.FileSHA256(t, filepath.Join(outDir, "license_cc_by.txt")); got != swarm.ExpectedSHA["license_cc_by.txt"] {
 		t.Fatalf("daemon downloaded license_cc_by.txt SHA-256 mismatch")
+	}
+
+	// Submit a second job with --seed-ratio 0 so it finishes immediately to 'completed'.
+	code, job2Out, errOut := runBin(t, bin, stateDir, "",
+		"download", "--json", "--wait", "--seed-ratio", "0", "--state-dir", stateDir,
+		"-o", outDir, "--select", "0:1", swarm.TorrentDir)
+	if code != cli.ExitOK {
+		t.Fatalf("daemon download --seed-ratio 0 failed code=%d out=%s err=%s", code, job2Out, errOut)
+	}
+	var job2 daemon.JobStatus
+	if err := json.Unmarshal([]byte(job2Out), &job2); err != nil || job2.State != daemon.JobCompleted {
+		t.Fatalf("expected completed daemon job with --seed-ratio 0, got: %s", job2Out)
 	}
 
 	// Verify status -v and status --debug work.
@@ -224,7 +240,7 @@ func TestE2EDaemonSubcommands(t *testing.T) {
 
 	// Remove completed jobs via `remove --completed --json`.
 	code, rmOut, errOut := runBin(t, bin, stateDir, "", "remove", "--completed", "--json", "--state-dir", stateDir)
-	if code != cli.ExitOK || !strings.Contains(rmOut, job.ID) {
+	if code != cli.ExitOK || !strings.Contains(rmOut, job2.ID) {
 		t.Fatalf("remove --completed failed code=%d out=%s err=%s", code, rmOut, errOut)
 	}
 

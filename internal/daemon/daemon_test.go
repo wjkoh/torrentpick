@@ -2,11 +2,18 @@ package daemon_test
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/torrent"
+	"github.com/anacrolix/torrent/metainfo"
+	"github.com/anacrolix/torrent/storage"
 
 	"github.com/wjkoh/torrentpick/internal/daemon"
 	"github.com/wjkoh/torrentpick/internal/index"
@@ -252,5 +259,99 @@ func TestDaemonSocketPathFallbackForDeepPath(t *testing.T) {
 	}
 	if sock != daemon.SocketPath(deep) {
 		t.Fatal("SocketPath must be deterministic")
+	}
+}
+
+func TestDaemonSeedingUntilRatioReachedAndPrunesCache(t *testing.T) {
+	swarm := testutil.NewLocalSwarm(t)
+	defer swarm.Close()
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	outDir := filepath.Join(t.TempDir(), "downloads")
+	d, client, stop := startTestDaemon(t, stateDir)
+	defer stop()
+
+	entries, err := index.IndexTorrents([]string{swarm.BundleBPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Submit with SeedRatio=1.0 and SeedTime=5 -> should save file immediately and enter JobSeeding.
+	job, err := client.SubmitJob(daemon.SubmitJobRequest{
+		OutDir:       outDir,
+		SeedRatio:    1.0,
+		SeedTime:     5,
+		SkipExisting: true,
+		Groups:       index.GroupSelected(entries),
+	})
+	if err != nil {
+		t.Fatalf("SubmitJob: %v", err)
+	}
+	seedingJob := waitJobState(t, client, job.ID, daemon.JobSeeding, 20*time.Second)
+	if seedingJob.SeedRatio != 1.0 {
+		t.Fatalf("expected SeedRatio=1.0, got %v", seedingJob.SeedRatio)
+	}
+	// Verify the downloaded file is ALREADY verified and saved on disk while seeding!
+	dst := filepath.Join(outDir, "license_cc_by.txt")
+	if got := testutil.FileSHA256(t, dst); got != swarm.ExpectedSHA["license_cc_by.txt"] {
+		t.Fatalf("license_cc_by.txt not saved properly before seeding")
+	}
+
+	// Start a second local BitTorrent leecher pointing directly at our daemon's listen port
+	// so our daemon uploads 100% of the file and hits SeedRatio >= 1.0!
+	mi, err := metainfo.LoadFromFile(swarm.BundleBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Strip tracker so leecher downloads exclusively from our daemon peer.
+	mi.Announce = ""
+	mi.AnnounceList = nil
+
+	silent := slog.New(slog.NewTextHandler(io.Discard, nil))
+	leechCfg := torrent.NewDefaultClientConfig()
+	leechCfg.ListenHost = func(string) string { return "127.0.0.1" }
+	leechCfg.ListenPort = 0
+	leechCfg.DisableIPv6 = true
+	leechCfg.NoDHT = true
+	leechCfg.DisablePEX = true
+	leechCfg.Slogger = silent
+	leechCfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir:   t.TempDir(),
+		PieceCompletion: storage.NewMapPieceCompletion(),
+		DisableMmap:     true,
+		Logger:          silent,
+	})
+	leecher, err := torrent.NewClient(leechCfg)
+	if err != nil {
+		t.Fatalf("start local leecher: %v", err)
+	}
+	defer leecher.Close()
+
+	lt, err := leecher.AddTorrent(mi)
+	if err != nil {
+		t.Fatalf("leecher AddTorrent: %v", err)
+	}
+	<-lt.GotInfo()
+	lt.AddPeers([]torrent.PeerInfo{{
+		Addr: netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(d.LocalPort())),
+	}})
+	lt.DownloadAll()
+
+	// Wait for daemon job to reach SeedRatio >= 1.0 and transition cleanly to JobCompleted.
+	doneJob := waitJobState(t, client, job.ID, daemon.JobCompleted, 25*time.Second)
+	if doneJob.Ratio < 1.0 {
+		t.Fatalf("expected final ratio >= 1.0, got %.2f (uploaded=%d total=%d)", doneJob.Ratio, doneJob.UploadedBytes, doneJob.TotalBytes)
+	}
+
+	// Verify temporary cache was pruned after seeding completed cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(stateDir, "cache", "license_cc_by.txt")); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected cache file to be pruned after seeding finished")
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

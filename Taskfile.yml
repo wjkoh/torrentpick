@@ -30,7 +30,7 @@ tasks:
     desc: Install static torrentpick binary into ~/.local/bin
     cmds:
       - mkdir -p "$HOME/.local/bin"
-      - CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.2.2" -o "$HOME/.local/bin/torrentpick" ./cmd/torrentpick
+      - CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.3.0" -o "$HOME/.local/bin/torrentpick" ./cmd/torrentpick
 
   check:go:
     desc: Format check, vet, and race-enabled tests

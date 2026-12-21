@@ -95,6 +95,7 @@ func StandaloneStateDir(outDir string) string {
 type Options struct {
 	Flatten      bool
 	SeedTime     int
+	SeedRatio    float64
 	MaxConns     int
 	ListenPort   int
 	NoUpload     bool
@@ -125,7 +126,7 @@ func ExecuteDownloads(ctx context.Context, outDir string, groups []index.Group, 
 	clCfg := torrent.NewDefaultClientConfig()
 	clCfg.ListenPort = opts.ListenPort
 	clCfg.NoUpload = opts.NoUpload
-	clCfg.Seed = opts.SeedTime > 0
+	clCfg.Seed = !opts.NoUpload && (opts.SeedTime > 0 || opts.SeedRatio > 0)
 	if opts.MaxConns > 0 {
 		clCfg.EstablishedConnsPerTorrent = opts.MaxConns
 		clCfg.HalfOpenConnsPerTorrent = opts.MaxConns / 2
@@ -187,7 +188,7 @@ func ExecuteDownloads(ctx context.Context, outDir string, groups []index.Group, 
 
 		// Fast path: if every selected file already exists with exact expected size
 		// and no seeding is requested, skip adding the torrent to the BitTorrent swarm.
-		if opts.SkipExisting && opts.SeedTime <= 0 {
+		if opts.SkipExisting && opts.SeedTime <= 0 && opts.SeedRatio <= 0 {
 			allSkipped := true
 			savedPaths := make([]string, 0, len(g.Indices))
 			for _, idx := range g.Indices {
@@ -365,16 +366,56 @@ func ExecuteDownloads(ctx context.Context, outDir string, groups []index.Group, 
 		at.group.SavedPaths = saved
 	}
 
-	if opts.SeedTime > 0 && totalPending > 0 {
-		if !opts.JSONOutput {
-			fmt.Fprintf(stderr, "Seeding %d torrent(s) in parallel for %d minute(s)...\n", len(active), opts.SeedTime)
+	if !opts.NoUpload && (opts.SeedTime > 0 || opts.SeedRatio > 0) && totalPending > 0 {
+		if !opts.JSONOutput && !opts.ProgressJSON {
+			fmt.Fprintf(stderr, "Seeding %d torrent(s) (target ratio: %.2fx, max time: %dm)...\n",
+				len(active), opts.SeedRatio, opts.SeedTime)
 		}
-		timer := time.NewTimer(time.Duration(opts.SeedTime) * time.Minute)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return ctx.Err()
+		seedStart := time.Now()
+		rates := NewRateTracker(5 * time.Second)
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			var wireDown, wireUp int64
+			var activePeers int
+			for _, at := range active {
+				ts := at.tor.Stats()
+				wireDown += ts.BytesReadUsefulData.Int64()
+				wireUp += ts.BytesWrittenData.Int64()
+				activePeers += ts.ActivePeers
+			}
+			_, upRate := rates.Record(time.Now(), wireDown, wireUp)
+			var ratio float64
+			if grandTotal > 0 {
+				ratio = float64(wireUp) / float64(grandTotal)
+			}
+			elapsed := time.Since(seedStart)
+
+			if !opts.JSONOutput && !opts.ProgressJSON {
+				fmt.Fprintf(stderr, "\r  [seeding] ratio %.2fx | ↑%s/s | peers: %d | elapsed %s   ",
+					ratio, index.FormatBytes(int64(upRate)), activePeers, elapsed.Round(time.Second))
+			}
+			if opts.SeedRatio > 0 && ratio >= opts.SeedRatio {
+				if !opts.JSONOutput && !opts.ProgressJSON {
+					fmt.Fprintf(stderr, "\n")
+				}
+				break
+			}
+			if opts.SeedTime > 0 && elapsed >= time.Duration(opts.SeedTime)*time.Minute {
+				if !opts.JSONOutput && !opts.ProgressJSON {
+					fmt.Fprintf(stderr, "\n")
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				if !opts.JSONOutput && !opts.ProgressJSON {
+					fmt.Fprintf(stderr, "\n")
+				}
+				return ctx.Err()
+			case <-ticker.C:
+			}
 		}
 	}
 
