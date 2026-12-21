@@ -1,8 +1,8 @@
 class Torrentpick < Formula
   desc "Pure-Go multi-torrent selective downloader with live TUI, daemon, and agent CLI"
   homepage "https://github.com/wjkoh/torrentpick"
-  url "https://github.com/wjkoh/torrentpick/archive/refs/tags/v0.2.2.tar.gz"
-  sha256 "46f5c4127a23e454a1a3e6a732cc712ee2e7fbce4601931b5cf21186d3f53b8f"
+  url "https://github.com/wjkoh/torrentpick/archive/refs/tags/v0.3.0.tar.gz"
+  sha256 "23b5f4b8d4e4f80e559a29e3205c6ea61fb7d1d47f9e33152fac1e3a4fcbf714"
   license "Apache-2.0"
   head "https://github.com/wjkoh/torrentpick.git", branch: "main"
 
