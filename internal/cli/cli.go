@@ -60,13 +60,13 @@ type downloadFlags struct {
 func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		// When run interactively with no arguments and a daemon is running,
-		// reattach straight into the unified TUI transfers view.
+		// reattach straight into the unified TUI (restoring the last catalog if available).
 		if isTerminalReader(stdin) {
 			stateDir := daemon.DefaultStateDir()
 			if health, err := daemon.Probe(stateDir); err == nil {
 				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 				defer stop()
-				if err := tui.RunTransfers(ctx, daemon.NewClient(stateDir), health, stdin, stderr); err != nil {
+				if err := reattachLiveTUI(ctx, daemon.NewClient(stateDir), health, "", stdin, stderr); err != nil {
 					return emitErr(stdout, stderr, false, ExitRuntime, err.Error())
 				}
 				return ExitOK
@@ -102,46 +102,33 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 }
 
 func printRootUsage(w io.Writer, version string) {
-	fmt.Fprintf(w, `torrentpick %s - pure-Go multi-torrent indexer and selective downloader
+	fmt.Fprintf(w, `torrentpick %s - selective multi-torrent downloader (TUI + daemon + agent CLI)
 
-Usage:
-  torrentpick [flags] <file.torrent|dir> [...]            Unified live TUI (search + transfers)
-  torrentpick                                             Reattach unified TUI to running daemon
-  torrentpick list [flags] <file.torrent|dir> [...]       Instant bencode file listing and search
-  torrentpick download [flags] <file.torrent|dir> [...]   Headless non-interactive selective download
-  torrentpick status [--json | -v | --debug]              Inspect daemon jobs, files, or raw swarm state
-  torrentpick pause|resume <job-id> [--json]              Pause or resume a daemon job
-  torrentpick remove <job-id|--completed|--all> [--json]  Remove one or more daemon jobs (alias: cancel)
-  torrentpick daemon [--stop] [--log-level warn]          Run or stop the background Unix-socket daemon
-  torrentpick version [--json]                            Print version information
+Interactive TUI:
+  torrentpick [flags] <torrent|dir> ...   Search torrents and manage live transfers
+  torrentpick                             Reattach to running daemon (restores last catalog)
 
-Unified Live TUI + Background Daemon:
-  - Running 'torrentpick -o ./out ~/torrents/*.torrent' auto-starts a detached daemon.
-  - Press TAB or ENTER on a file to start downloading immediately and pin progress on top.
-  - Press ESC, Ctrl+C, or q (when search is empty) to detach while transfers keep running.
-  - Run 'torrentpick' with no arguments (or 'torrentpick watch') anytime to reattach.
-  - Pass --standalone for direct foreground transfer with persistent <outDir>/.torrentpick-state/.
+Transfers & Daemon:
+  torrentpick status [-v | --json | --debug]          Show daemon and transfer status
+  torrentpick pause <job-id>                          Pause a transfer
+  torrentpick resume <job-id>                         Resume a paused transfer
+  torrentpick remove <job-id | --completed | --all>   Remove transfer(s)
+  torrentpick daemon [--stop]                         Run or stop the background daemon
 
-Agent Pipeline Examples:
-  # 1. Search across multiple .torrent files with multi-word AND + !exclude
-  torrentpick list --json --sort size-desc -q "climate 2026 !demo" ./torrents/
+Headless / AI-Agent Automation:
+  torrentpick list [flags] <torrent|dir> ...          Search files (--json / --ndjson / --sort)
+  torrentpick download [flags] <torrent|dir> ...      Non-interactive download (--select / --match / --from-stdin)
 
-  # 2. Preview exact files and byte totals without touching the network
-  torrentpick download --dry-run --json -o ./out --match "climate !demo" ./torrents/
+Common Flags:
+  -o, --out <dir>       Destination directory (default "./downloads")
+  -q, --query <text>    Search filter (multi-word AND, !exclude)
+      --flatten         Save files directly in -o without nested folders
+      --seed-time <m>   Minutes to seed after completion (default 0)
+      --standalone      Foreground download without background daemon
+  -V, --version         Print version
 
-  # 3. Pipe filtered NDJSON entries directly into download
-  torrentpick list --ndjson -q "Sintel_meta" Sintel_archive.torrent | torrentpick download --from-stdin --json -o ./out
-
-  # 4. Download exact IDs returned by 'list' (<torrentIdx>:<fileIdx>)
-  torrentpick download --json -o ./out --select "0:1,0:3-5,1:1" a.torrent b.torrent
-
-Exit Codes:
-  0  Success (or user cancelled interactive picker)
-  1  Runtime or transfer error
-  2  Invalid flags or missing arguments
-  3  Safety guardrail exceeded (--max-files or --max-bytes-gb)
-
-Run 'torrentpick <subcommand> --help' for detailed flags.
+Exit Codes:  0 ok  ·  1 runtime error  ·  2 usage error  ·  3 safety cap exceeded
+Run 'torrentpick <command> --help' for all subcommand flags.
 `, version)
 }
 
@@ -372,6 +359,13 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 				if err != nil {
 					return emitErr(stdout, stderr, cfg.JSONOutput, ExitRuntime, err.Error())
 				}
+				_, _ = dc.SaveSession(daemon.Session{
+					Torrents:     torrents,
+					OutDir:       cfg.OutDir,
+					Flatten:      cfg.Flatten,
+					SeedTime:     cfg.SeedTime,
+					SkipExisting: cfg.SkipExisting,
+				})
 				pickerCfg := tui.PickerConfig{
 					Query:        cfg.Query,
 					OutDir:       cfg.OutDir,
@@ -686,10 +680,14 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	var stateDir string
+	var (
+		stateDir string
+		query    string
+	)
 	fs := flag.NewFlagSet("torrentpick watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&stateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory")
+	fs.StringVar(&query, "q", "", "Initial search query when restoring last catalog")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
@@ -707,10 +705,43 @@ func runWatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := tui.RunTransfers(ctx, c, health, stdin, stderr); err != nil {
+	if err := reattachLiveTUI(ctx, c, health, query, stdin, stderr); err != nil {
 		return emitErr(stdout, stderr, false, ExitRuntime, err.Error())
 	}
 	return ExitOK
+}
+
+// reattachLiveTUI restores the daemon's saved torrent catalog (if any .torrent
+// files still exist on disk) so reattaching with bare `torrentpick` lets the
+// user both monitor active transfers and keep searching/adding more files.
+func reattachLiveTUI(ctx context.Context, c *daemon.Client, health *daemon.HealthStatus, query string, stdin io.Reader, stderr io.Writer) error {
+	var entries []index.Entry
+	cfg := tui.PickerConfig{
+		Query:        query,
+		OutDir:       "./downloads",
+		SkipExisting: true,
+	}
+	if sess, err := c.GetSession(); err == nil && sess != nil {
+		if sess.OutDir != "" {
+			cfg.OutDir = sess.OutDir
+		}
+		cfg.Flatten = sess.Flatten
+		cfg.SeedTime = sess.SeedTime
+		cfg.SkipExisting = sess.SkipExisting
+
+		var existing []string
+		for _, tp := range sess.Torrents {
+			if st, statErr := os.Stat(tp); statErr == nil && !st.IsDir() {
+				existing = append(existing, tp)
+			}
+		}
+		if len(existing) > 0 {
+			if indexed, idxErr := index.IndexTorrents(existing); idxErr == nil {
+				entries = indexed
+			}
+		}
+	}
+	return tui.RunLivePicker(ctx, entries, cfg, c, health, stdin, stderr)
 }
 
 func runJobAction(action string, args []string, stdout, stderr io.Writer) int {

@@ -114,6 +114,17 @@ type HealthStatus struct {
 	FDLimit    uint64 `json:"fd_limit"`
 }
 
+// Session persists the last interactive workspace (torrent files and transfer options)
+// so reattaching with bare `torrentpick` restores both live transfers and catalog search.
+type Session struct {
+	Torrents     []string  `json:"torrents"`
+	OutDir       string    `json:"out_dir"`
+	Flatten      bool      `json:"flatten"`
+	SeedTime     int       `json:"seed_time"`
+	SkipExisting bool      `json:"skip_existing"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
 type jobLedger struct {
 	NextID int          `json:"next_id"`
 	Jobs   []*JobStatus `json:"jobs"`
@@ -136,15 +147,16 @@ type Config struct {
 
 // Daemon runs a persistent BitTorrent client with a Unix-socket JSON control API.
 type Daemon struct {
-	cfg        Config
-	socketPath string
-	ledgerPath string
-	cacheDir   string
-	logPath    string
-	logFile    *os.File
-	logger     *slog.Logger
-	fdLimit    uint64
-	startedAt  time.Time
+	cfg         Config
+	socketPath  string
+	ledgerPath  string
+	sessionPath string
+	cacheDir    string
+	logPath     string
+	logFile     *os.File
+	logger      *slog.Logger
+	fdLimit     uint64
+	startedAt   time.Time
 
 	pc     storage.PieceCompletion
 	client *torrent.Client
@@ -152,6 +164,7 @@ type Daemon struct {
 	mu       sync.Mutex
 	nextID   int
 	jobs     map[string]*managedJob
+	session  Session
 	torRefs  map[metainfo.Hash]int
 	fileRefs map[string]int // "<infoHashHex>:<fileIdx>" -> active job count
 	closing  bool
@@ -292,22 +305,23 @@ func New(cfg Config) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		cfg:        cfg,
-		socketPath: SocketPath(stateDir),
-		ledgerPath: filepath.Join(stateDir, "jobs.json"),
-		cacheDir:   cacheDir,
-		logPath:    logPath,
-		logFile:    logFile,
-		logger:     appLogger,
-		fdLimit:    fdLimit,
-		startedAt:  time.Now(),
-		pc:         pc,
-		client:     client,
-		nextID:     1,
-		jobs:       make(map[string]*managedJob),
-		torRefs:    make(map[metainfo.Hash]int),
-		fileRefs:   make(map[string]int),
-		shutdown:   make(chan struct{}),
+		cfg:         cfg,
+		socketPath:  SocketPath(stateDir),
+		ledgerPath:  filepath.Join(stateDir, "jobs.json"),
+		sessionPath: filepath.Join(stateDir, "session.json"),
+		cacheDir:    cacheDir,
+		logPath:     logPath,
+		logFile:     logFile,
+		logger:      appLogger,
+		fdLimit:     fdLimit,
+		startedAt:   time.Now(),
+		pc:          pc,
+		client:      client,
+		nextID:      1,
+		jobs:        make(map[string]*managedJob),
+		torRefs:     make(map[metainfo.Hash]int),
+		fileRefs:    make(map[string]int),
+		shutdown:    make(chan struct{}),
 	}
 
 	if err := d.loadLedger(); err != nil {
@@ -318,6 +332,7 @@ func New(cfg Config) (*Daemon, error) {
 		}
 		return nil, fmt.Errorf("load job ledger: %w", err)
 	}
+	_ = d.loadSession()
 
 	d.logger.Info("daemon_initialized",
 		"pid", os.Getpid(),
@@ -349,6 +364,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", d.handleHealth)
 	mux.HandleFunc("GET /v1/debug", d.handleDebug)
+	mux.HandleFunc("GET /v1/session", d.handleGetSession)
+	mux.HandleFunc("PUT /v1/session", d.handlePutSession)
 	mux.HandleFunc("GET /v1/jobs", d.handleListJobs)
 	mux.HandleFunc("POST /v1/jobs", d.handleCreateJob)
 	mux.HandleFunc("DELETE /v1/jobs", d.handleBulkDeleteJobs)
@@ -486,6 +503,113 @@ func (d *Daemon) saveLedgerLocked() error {
 		return err
 	}
 	return os.Rename(tmp, d.ledgerPath)
+}
+
+func (d *Daemon) loadSession() error {
+	raw, err := os.ReadFile(d.sessionPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var s Session
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return err
+	}
+	d.session = s
+	return nil
+}
+
+func (d *Daemon) saveSessionLocked() error {
+	raw, err := json.MarshalIndent(d.session, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := d.sessionPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, d.sessionPath)
+}
+
+func (d *Daemon) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	s := d.session
+	s.Torrents = append([]string(nil), d.session.Torrents...)
+	// If no interactive session was explicitly saved yet, derive torrent paths and
+	// output directory from existing jobs so bare `torrentpick` can still search.
+	if len(s.Torrents) == 0 && len(d.jobs) > 0 {
+		seen := make(map[string]struct{})
+		var outDir string
+		for _, mj := range d.jobs {
+			if outDir == "" && mj.status.OutDir != "" {
+				outDir = mj.status.OutDir
+			}
+			for _, g := range mj.status.Groups {
+				if g.TorrentPath == "" {
+					continue
+				}
+				if _, ok := seen[g.TorrentPath]; !ok {
+					seen[g.TorrentPath] = struct{}{}
+					s.Torrents = append(s.Torrents, g.TorrentPath)
+				}
+			}
+		}
+		sort.Strings(s.Torrents)
+		if s.OutDir == "" {
+			s.OutDir = outDir
+		}
+		if s.UpdatedAt.IsZero() {
+			s.SkipExisting = true
+		}
+	}
+	d.mu.Unlock()
+	if s.Torrents == nil {
+		s.Torrents = []string{}
+	}
+	writeHTTPJSON(w, http.StatusOK, s)
+}
+
+func (d *Daemon) handlePutSession(w http.ResponseWriter, r *http.Request) {
+	var req Session
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: "invalid JSON body: " + err.Error(), Code: 2})
+		return
+	}
+	seen := make(map[string]struct{})
+	cleanTorrents := make([]string, 0, len(req.Torrents))
+	for _, tp := range req.Torrents {
+		if tp == "" {
+			continue
+		}
+		abs, err := filepath.Abs(tp)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[abs]; dup {
+			continue
+		}
+		seen[abs] = struct{}{}
+		cleanTorrents = append(cleanTorrents, abs)
+	}
+	sort.Strings(cleanTorrents)
+	req.Torrents = cleanTorrents
+	if req.OutDir != "" {
+		if absOut, err := filepath.Abs(req.OutDir); err == nil {
+			req.OutDir = absOut
+		}
+	}
+	req.UpdatedAt = time.Now()
+
+	d.mu.Lock()
+	d.session = req
+	_ = d.saveSessionLocked()
+	snap := d.session
+	snap.Torrents = append([]string(nil), d.session.Torrents...)
+	d.mu.Unlock()
+
+	writeHTTPJSON(w, http.StatusOK, snap)
 }
 
 func (d *Daemon) snapshotJobLocked(mj *managedJob) JobStatus {

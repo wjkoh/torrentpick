@@ -173,6 +173,24 @@ func (c *Client) Health() (*HealthStatus, error) {
 	return &hs, nil
 }
 
+// GetSession retrieves the last saved interactive session (or job-derived catalog) via GET /v1/session.
+func (c *Client) GetSession() (*Session, error) {
+	var s Session
+	if err := c.doJSON(http.MethodGet, "/v1/session", nil, &s); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// SaveSession persists the active interactive workspace via PUT /v1/session.
+func (c *Client) SaveSession(s Session) (*Session, error) {
+	var out Session
+	if err := c.doJSON(http.MethodPut, "/v1/session", s, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // DebugStatus returns the raw anacrolix/torrent status dump from GET /v1/debug.
 func (c *Client) DebugStatus() (string, error) {
 	req, err := http.NewRequest(http.MethodGet, "http://unix/v1/debug", nil)

@@ -18,7 +18,7 @@ Running `torrentpick -o ./out ~/torrents/*.torrent` auto-starts a detached backg
 
 ### Reattach to Transfers Anytime
 
-Running `torrentpick` with no arguments (or `torrentpick watch`) reattaches the exact same interface directly to your running daemon, with `Space` or `→` to expand per-file progress on multi-file jobs.
+Running `torrentpick` with no arguments reattaches to your running daemon, automatically restores your last `.torrent` catalog so you can keep searching and adding files, or shows a clean transfers-only view when no catalog was opened yet. Press `→` (or `Space`/`v` in transfers-only mode) to expand per-file progress on multi-file jobs.
 
 ![torrentpick transfers view](docs/screenshots/tui-watch.svg)
 
@@ -126,15 +126,15 @@ torrentpick download --json --wait -o ./out --select "0:1,0:3-5,1:1" a.torrent b
 
 | Command | Purpose |
 | :--- | :--- |
-| **pick** | Default unified live TUI with multi-torrent search and sticky transfers |
-| **list** | Instant bencode file listing with `-q`, `--regex`, `--sort`, `--limit`, `--json`, and `--ndjson` |
-| **download** | Strictly headless selective download via `--select`, `--match`, `--match-regex`, or `--from-stdin` |
-| **status** | Print daemon health and job summaries with `--json`, `-v`, or `--debug` |
-| **watch** | Alias for running `torrentpick` with no arguments to reattach to daemon transfers |
-| **pause / resume** | Pause or resume a daemon job by ID with optional `--json` output |
-| **remove / cancel** | Remove a single job by ID, `--completed`, or `--all` |
-| **daemon** | Run the Unix-socket daemon foreground process or stop it via `--stop` |
-| **version** | Print build version in plain text or `--json` |
+| **`torrentpick <torrent\|dir>...`** | Open unified live TUI to search torrents and manage transfers (saves catalog session in daemon) |
+| **`torrentpick`** | Reattach unified TUI to running daemon (restores last catalog, or transfers-only if none) |
+| **`status`** | Print daemon health and transfer summaries with `-v`, `--json`, or `--debug` |
+| **`pause` / `resume`** | Pause or resume a daemon transfer by job ID |
+| **`remove`** | Remove a single job by ID, `--completed`, or `--all` |
+| **`daemon`** | Run the Unix-socket background daemon or stop it via `--stop` |
+| **`list`** | Instant bencode search with `-q`, `--regex`, `--sort`, `--limit`, `--json`, and `--ndjson` |
+| **`download`** | Strictly headless selective download via `--select`, `--match`, `--match-regex`, or `--from-stdin` |
+| **`version`** | Print build version in plain text or `--json` |
 
 ### Exit Codes
 
