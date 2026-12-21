@@ -4,9 +4,9 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/wjkoh/torrentpick.svg)](https://pkg.go.dev/github.com/wjkoh/torrentpick)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-`torrentpick` is a pure-Go multi-torrent selective downloader with one minimal TUI, an auto-starting background daemon, and an AI-agent JSON CLI.
+Search terabyte torrents and download only the files you need. One static Go binary with a live terminal UI, background seeding daemon, and JSON CLI for AI agents.
 
-Pass `.torrent` files to search and start selective transfers; run bare `torrentpick` with no arguments to view and manage live daemon transfers. It ships as a single `CGO_ENABLED=0` static binary with zero runtime dependencies.
+Pass `.torrent` files to search and start selective transfers; run bare `torrentpick` with no arguments to view and manage live daemon transfers. Zero runtime dependencies (`CGO_ENABLED=0`).
 
 ## Screenshots
 
