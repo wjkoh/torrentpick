@@ -6,7 +6,7 @@
 
 Search terabyte torrents and download only the files you need. One static Go binary with a live terminal UI, background seeding daemon, and JSON CLI for AI agents.
 
-Pass `.torrent` files to search and start selective transfers; run bare `torrentpick` with no arguments to view and manage live daemon transfers. Zero runtime dependencies (`CGO_ENABLED=0`).
+Pass `.torrent` files to search and start selective transfers; run bare `torrentpick` with no arguments to view and manage live daemon transfers. Zero runtime dependencies (`CGO_ENABLED=0`). Read the design write-up at [wjkoh.com/posts/torrentpick](https://wjkoh.com/posts/torrentpick/).
 
 ## Screenshots
 
