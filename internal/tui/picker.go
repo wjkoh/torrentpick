@@ -102,13 +102,14 @@ type pickerModel struct {
 	selectedOrd []int
 
 	// Derived display state.
-	pinnedOrd   []int
-	filteredIdx []int
-	rows        []listRow
-	cursor      int
-	scrollOff   int
-	width       int
-	height      int
+	pinnedOrd    []int
+	filteredIdx  []int
+	rows         []listRow
+	cursor       int
+	pinnedScroll int
+	resultScroll int
+	width        int
+	height       int
 
 	confirmed       bool
 	cancelled       bool
@@ -280,13 +281,39 @@ func (m *pickerModel) rebuildList() {
 	}
 	if len(m.rows) == 0 {
 		m.cursor = 0
-		m.scrollOff = 0
+		m.pinnedScroll = 0
+		m.resultScroll = 0
 		return
 	}
 	if m.cursor >= len(m.rows) {
 		m.cursor = len(m.rows) - 1
 	}
 	if m.cursor < 0 {
+		m.cursor = 0
+	}
+	m.ensureCursorVisible()
+}
+
+func (m *pickerModel) pinnedCount() int {
+	n := 0
+	for _, r := range m.rows {
+		if !r.pinned {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+func (m *pickerModel) onQueryChanged() {
+	m.rebuildList()
+	m.resultScroll = 0
+	pinCnt := m.pinnedCount()
+	if pinCnt < len(m.rows) {
+		m.cursor = pinCnt
+	} else if len(m.rows) > 0 {
+		m.cursor = len(m.rows) - 1
+	} else {
 		m.cursor = 0
 	}
 	m.ensureCursorVisible()
@@ -344,28 +371,130 @@ func (m pickerModel) liveStats() (activeCount, doneCount, pausedCount, totalPeer
 	return
 }
 
+func (m pickerModel) leftPaneMetrics() (innerW, innerH int) {
+	w := max(54, m.width)
+	h := max(20, m.height)
+	showRight := w >= 92
+	extraLines := 0
+	if m.notice != "" {
+		extraLines = 1
+	}
+	bodyHeight := max(8, h-7-extraLines)
+	leftWidth := w
+	if showRight {
+		rightWidth := max(38, w*40/100)
+		leftWidth = w - rightWidth - 1
+	}
+	return max(24, leftWidth-4), max(6, bodyHeight-2)
+}
+
+func (m pickerModel) sectionBudgets(innerW, innerH, pinCnt, resCnt int) (pinBudget, resBudget int) {
+	if pinCnt == 0 {
+		return 0, innerH
+	}
+	if resCnt == 0 {
+		// Leave room for the 1-line divider + empty results notice if pane is tall enough.
+		if innerH >= 6 {
+			return innerH - 2, 2
+		}
+		return innerH, 0
+	}
+	// Compute exact rendered lines required by all pinned rows + 1 header line.
+	neededPin := 1
+	for i := 0; i < pinCnt; i++ {
+		neededPin += len(m.renderRow(m.rows[i], i == m.cursor, innerW))
+	}
+	capRatio := 45
+	if m.cursor < pinCnt {
+		capRatio = 55
+	}
+	maxPin := max(3, innerH*capRatio/100)
+	// Always keep at least 3 lines for RESULTS (1 header + 1 two-line row) plus 1 divider line.
+	if maxPin > innerH-4 {
+		maxPin = max(3, innerH-4)
+	}
+	pinBudget = min(neededPin, maxPin)
+	resBudget = max(3, innerH-pinBudget-1)
+	return pinBudget, resBudget
+}
+
 func (m *pickerModel) visibleItemSlots() int {
-	avail := m.height - 11
-	if avail < 6 {
-		avail = 6
-	}
-	slots := avail / 2
-	if slots < 3 {
-		slots = 3
-	}
+	_, innerH := m.leftPaneMetrics()
+	slots := max(3, (innerH-2)/2)
 	return slots
 }
 
 func (m *pickerModel) ensureCursorVisible() {
-	slots := m.visibleItemSlots()
-	if m.cursor < m.scrollOff {
-		m.scrollOff = m.cursor
+	pinCnt := m.pinnedCount()
+	resCnt := len(m.rows) - pinCnt
+	innerW, innerH := m.leftPaneMetrics()
+	pinBudget, resBudget := m.sectionBudgets(innerW, innerH, pinCnt, resCnt)
+
+	// Clamp pinnedScroll to valid range.
+	if pinCnt == 0 {
+		m.pinnedScroll = 0
+	} else {
+		if m.pinnedScroll < 0 {
+			m.pinnedScroll = 0
+		}
+		if m.pinnedScroll >= pinCnt {
+			m.pinnedScroll = pinCnt - 1
+		}
+		if m.cursor < pinCnt {
+			availLines := max(2, pinBudget-1)
+			if m.cursor < m.pinnedScroll {
+				m.pinnedScroll = m.cursor
+			}
+			for m.pinnedScroll < m.cursor {
+				used := 0
+				for i := m.pinnedScroll; i <= m.cursor; i++ {
+					used += len(m.renderRow(m.rows[i], i == m.cursor, innerW))
+				}
+				if used <= availLines {
+					break
+				}
+				m.pinnedScroll++
+			}
+		} else {
+			// When browsing results, pull pinnedScroll back to 0 if all pinned rows fit in pinBudget.
+			totalPinLines := 0
+			for i := 0; i < pinCnt; i++ {
+				totalPinLines += len(m.renderRow(m.rows[i], false, innerW))
+			}
+			if totalPinLines <= max(2, pinBudget-1) {
+				m.pinnedScroll = 0
+			}
+		}
 	}
-	if m.cursor >= m.scrollOff+slots {
-		m.scrollOff = m.cursor - slots + 1
-	}
-	if m.scrollOff < 0 {
-		m.scrollOff = 0
+
+	// Clamp and adjust resultScroll when cursor is in the results section.
+	if resCnt == 0 {
+		m.resultScroll = 0
+	} else {
+		if m.resultScroll < 0 {
+			m.resultScroll = 0
+		}
+		if m.resultScroll >= resCnt {
+			m.resultScroll = resCnt - 1
+		}
+		if m.cursor >= pinCnt {
+			resIdx := m.cursor - pinCnt
+			availLines := max(2, resBudget-1)
+			if resIdx < m.resultScroll {
+				m.resultScroll = resIdx
+			}
+			for m.resultScroll < resIdx {
+				used := 0
+				for i := m.resultScroll; i <= resIdx; i++ {
+					rowIdx := pinCnt + i
+					used += len(m.renderRow(m.rows[rowIdx], rowIdx == m.cursor, innerW))
+				}
+				if used <= availLines {
+					break
+				}
+				m.resultScroll++
+			}
+		}
 	}
 }
 
@@ -665,12 +794,7 @@ func (m pickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyCtrlU:
 			if m.query != "" {
 				m.query = ""
-				m.rebuildList()
-				pinnedLen := len(m.currentPinnedOrder())
-				if pinnedLen < len(m.rows) {
-					m.cursor = pinnedLen
-					m.ensureCursorVisible()
-				}
+				m.onQueryChanged()
 			}
 			return m, nil
 
@@ -681,7 +805,7 @@ func (m pickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.query = ""
 			}
-			m.rebuildList()
+			m.onQueryChanged()
 			return m, nil
 
 		case tea.KeyCtrlS:
@@ -693,18 +817,13 @@ func (m pickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(m.query) > 0 {
 				_, size := utf8.DecodeLastRuneInString(m.query)
 				m.query = m.query[:len(m.query)-size]
-				m.rebuildList()
-				pinnedLen := len(m.currentPinnedOrder())
-				if pinnedLen < len(m.rows) {
-					m.cursor = pinnedLen
-					m.ensureCursorVisible()
-				}
+				m.onQueryChanged()
 			}
 			return m, nil
 
 		case tea.KeySpace:
 			m.query += " "
-			m.rebuildList()
+			m.onQueryChanged()
 			return m, nil
 
 		case tea.KeyRunes:
@@ -713,12 +832,7 @@ func (m pickerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.query += string(msg.Runes)
-			m.rebuildList()
-			pinnedLen := len(m.currentPinnedOrder())
-			if pinnedLen < len(m.rows) {
-				m.cursor = pinnedLen
-				m.ensureCursorVisible()
-			}
+			m.onQueryChanged()
 			return m, nil
 		}
 	}
@@ -889,55 +1003,73 @@ func (m pickerModel) renderLeftPane(paneWidth, paneHeight int) string {
 	innerH := max(6, paneHeight-2)
 
 	var lines []string
-	pinnedOrder := m.currentPinnedOrder()
-	pinnedCount := len(pinnedOrder)
-	matchCount := len(m.filteredIdx)
+	pinCnt := m.pinnedCount()
+	resCnt := len(m.rows) - pinCnt
 
 	if len(m.rows) == 0 {
 		lines = append(lines, stylePathDim.Render("No matching files. Press Ctrl+U to clear search."))
-	} else {
-		slots := m.visibleItemSlots()
-		start := max(0, min(m.scrollOff, len(m.rows)-1))
-		shownPinnedHeader := false
-		shownResultsHeader := false
+		return stylePaneBorder.Width(paneWidth - 2).Height(innerH).Render(strings.Join(lines, "\n"))
+	}
 
-		for i := start; i < len(m.rows) && len(lines) < innerH; i++ {
-			if i-start >= slots+6 {
+	pinBudget, _ := m.sectionBudgets(innerW, innerH, pinCnt, resCnt)
+
+	// Sticky pinned section: stays visibly anchored at the top regardless of search
+	// query changes or scrolling inside the RESULTS section below.
+	if pinCnt > 0 && pinBudget > 0 {
+		var pinLines []string
+		startPin := max(0, min(m.pinnedScroll, pinCnt-1))
+		shownPin := 0
+		for i := startPin; i < pinCnt && len(pinLines) < pinBudget-1; i++ {
+			rowLines := m.renderRow(m.rows[i], i == m.cursor, innerW)
+			if len(pinLines)+len(rowLines) > pinBudget-1 && len(pinLines) > 0 {
 				break
 			}
-			row := m.rows[i]
-			if row.pinned && !shownPinnedHeader {
-				shownPinnedHeader = true
-				if m.liveMode {
-					active, done, _, _, rate := m.liveStats()
-					lines = append(lines, styleSectionPin.Render(fmt.Sprintf("★ PINNED LIVE TRANSFERS (%d · %d active · %d done · ↓ %s/s)",
-						pinnedCount, active, done, index.FormatBytes(int64(rate)))))
-				} else {
-					lines = append(lines, styleSectionPin.Render(fmt.Sprintf("★ PINNED SELECTED (%d · %s)",
-						pinnedCount, index.FormatBytes(m.selectedTotalBytes()))))
-				}
-				if len(lines) >= innerH {
-					break
+			for _, l := range rowLines {
+				if len(pinLines) < pinBudget-1 {
+					pinLines = append(pinLines, l)
 				}
 			}
-			if !row.pinned && !shownResultsHeader {
-				shownResultsHeader = true
-				if shownPinnedHeader && len(lines) < innerH {
-					lines = append(lines, stylePathDim.Render(strings.Repeat("─", min(innerW, 56))))
-				}
-				if len(lines) < innerH {
-					lines = append(lines, styleSectionRes.Render(fmt.Sprintf("RESULTS (%d matches)", matchCount)))
-				}
-				if len(lines) >= innerH {
-					break
-				}
-			}
+			shownPin++
+		}
 
-			for _, l := range m.renderRow(row, i == m.cursor, innerW) {
-				if len(lines) >= innerH {
-					break
+		scrollHint := ""
+		if shownPin < pinCnt {
+			scrollHint = fmt.Sprintf(" · showing %d-%d/%d", startPin+1, startPin+shownPin, pinCnt)
+		}
+		var pinHeader string
+		if m.liveMode {
+			active, done, _, _, rate := m.liveStats()
+			pinHeader = styleSectionPin.Render(fmt.Sprintf("★ PINNED LIVE TRANSFERS (%d · %d active · %d done · ↓ %s/s%s)",
+				pinCnt, active, done, index.FormatBytes(int64(rate)), scrollHint))
+		} else {
+			pinHeader = styleSectionPin.Render(fmt.Sprintf("★ PINNED SELECTED (%d · %s%s)",
+				pinCnt, index.FormatBytes(m.selectedTotalBytes()), scrollHint))
+		}
+		lines = append(lines, pinHeader)
+		lines = append(lines, pinLines...)
+	}
+
+	// Independent scrolling RESULTS section below the sticky pinned block.
+	if pinCnt > 0 && len(lines) < innerH {
+		lines = append(lines, stylePathDim.Render(strings.Repeat("─", min(innerW, 56))))
+	}
+	if len(lines) < innerH {
+		if resCnt == 0 {
+			lines = append(lines, styleSectionRes.Render("RESULTS (0 matches)"))
+			if len(lines) < innerH {
+				lines = append(lines, stylePathDim.Render("No unpinned matches. Press Ctrl+U to clear search."))
+			}
+		} else {
+			lines = append(lines, styleSectionRes.Render(fmt.Sprintf("RESULTS (%d matches)", resCnt)))
+			startRes := max(0, min(m.resultScroll, resCnt-1))
+			for i := startRes; i < resCnt && len(lines) < innerH; i++ {
+				rowIdx := pinCnt + i
+				for _, l := range m.renderRow(m.rows[rowIdx], rowIdx == m.cursor, innerW) {
+					if len(lines) >= innerH {
+						break
+					}
+					lines = append(lines, l)
 				}
-				lines = append(lines, l)
 			}
 		}
 	}

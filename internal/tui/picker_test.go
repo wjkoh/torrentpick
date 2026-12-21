@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -352,5 +353,224 @@ func TestTruncateFrontAndWrapText(t *testing.T) {
 	wrapped := wrapText("abcdefghijklmnopqrstuvwxyz", 10, 10)
 	if len(wrapped) != 3 || strings.Join(wrapped, "") != "abcdefghijklmnopqrstuvwxyz" {
 		t.Errorf("wrapText lossy: %v", wrapped)
+	}
+}
+
+func makeCatalogEntries(count int) []index.Entry {
+	groups := []string{"climate", "ocean", "genomics", "astronomy"}
+	out := make([]index.Entry, 0, count)
+	for i := 0; i < count; i++ {
+		grp := groups[i%len(groups)]
+		out = append(out, index.Entry{
+			ID:          fmt.Sprintf("%d:%d", i%len(groups), (i/len(groups))+1),
+			TorrentPath: fmt.Sprintf("/archives/%s_2026.torrent", grp),
+			TorrentName: grp + "_2026",
+			Index:       (i / len(groups)) + 1,
+			Path:        fmt.Sprintf("%s/batch_%02d/%s_dataset_%03d.parquet", grp, i/10, grp, i),
+			SizeLabel:   fmt.Sprintf("%d.00 MiB", 10+i),
+			SizeBytes:   int64(10+i) * 1024 * 1024,
+		})
+	}
+	return out
+}
+
+func typeQuery(m pickerModel, q string) pickerModel {
+	for _, r := range q {
+		if r == ' ' {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeySpace})
+		} else {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+	}
+	return m
+}
+
+// TestPickerPinnedVisibilityAcrossRepeatedSearchAndScrollLoops reproduces the
+// workflow of pinning a file, searching another file, scrolling down and up
+// repeatedly across multiple loops, and verifies pinned files never disappear
+// off the top of the viewport.
+func TestPickerPinnedVisibilityAcrossRepeatedSearchAndScrollLoops(t *testing.T) {
+	entries := makeCatalogEntries(48)
+	m := newPickerModel(entries, PickerConfig{OutDir: "/tmp/out"}, nil, nil)
+	m.width = 120
+	m.height = 30
+
+	assertInvariants := func(step string, mustSeePinned []string) {
+		t.Helper()
+		view := m.View()
+		if !strings.Contains(view, "▸") {
+			t.Fatalf("%s: cursor marker '▸' missing from View() (cursor=%d pinScroll=%d resScroll=%d)",
+				step, m.cursor, m.pinnedScroll, m.resultScroll)
+		}
+		if len(mustSeePinned) > 0 {
+			if !strings.Contains(view, "PINNED SELECTED") {
+				t.Fatalf("%s: PINNED SELECTED header disappeared!\n%s", step, view)
+			}
+			for _, name := range mustSeePinned {
+				if !strings.Contains(view, name) {
+					t.Fatalf("%s: pinned file %q disappeared from View()! (cursor=%d pinScroll=%d resScroll=%d)\n%s",
+						step, name, m.cursor, m.pinnedScroll, m.resultScroll, view)
+				}
+			}
+		}
+	}
+
+	// Loop 1..4: search -> scroll deep down -> scroll up -> pin -> clear -> search another -> scroll down/up.
+	queries := []string{"climate", "ocean", "genomics", "astronomy"}
+	var pinnedNames []string
+
+	for round, q := range queries {
+		// Clear previous query and type a new query.
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlU})
+		m = typeQuery(m, q)
+		assertInvariants(fmt.Sprintf("round %d after typing %q", round, q), pinnedNames)
+
+		// Move cursor down 9 times (forces deep scrolling inside RESULTS).
+		for step := 0; step < 9; step++ {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
+			assertInvariants(fmt.Sprintf("round %d down #%d", round, step+1), pinnedNames)
+		}
+
+		// Move cursor up 4 times.
+		for step := 0; step < 4; step++ {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyUp})
+			assertInvariants(fmt.Sprintf("round %d up #%d", round, step+1), pinnedNames)
+		}
+
+		// Pin the currently highlighted result.
+		curEntry := m.entries[m.rows[m.cursor].entryIdx]
+		_, fname := index.SplitPath(curEntry.Path)
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyTab})
+		// Only require all pinned names simultaneously while they fit in the sticky cap (first 3 fit easily at h=30).
+		if len(pinnedNames) < 3 {
+			pinnedNames = append(pinnedNames, fname)
+		}
+		assertInvariants(fmt.Sprintf("round %d right after pinning %s", round, fname), pinnedNames)
+
+		// Scroll up all the way to row 0 (entering PINNED section), then back down into RESULTS.
+		for step := 0; step < 12; step++ {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyUp})
+		}
+		if m.cursor != 0 {
+			t.Fatalf("round %d: expected cursor 0 after scrolling up, got %d", round, m.cursor)
+		}
+		view := m.View()
+		if !strings.Contains(view, "PINNED SELECTED") || !strings.Contains(view, "▸") {
+			t.Fatalf("round %d: top of pinned section broken", round)
+		}
+
+		// Edit query using Backspace + Ctrl+W + new characters to verify every edit path keeps pinned visible.
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyBackspace})
+		assertInvariants(fmt.Sprintf("round %d after backspace", round), pinnedNames)
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeySpace})
+		m = typeQuery(m, "dataset")
+		assertInvariants(fmt.Sprintf("round %d after space+dataset", round), pinnedNames)
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlW})
+		assertInvariants(fmt.Sprintf("round %d after Ctrl+W", round), pinnedNames)
+
+		// Search for a query with ZERO unpinned matches -> pinned items MUST stay visible!
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlU})
+		m = typeQuery(m, "zzzz_no_match_xyz")
+		assertInvariants(fmt.Sprintf("round %d zero-match query", round), pinnedNames)
+	}
+
+	// Stress test overflow: pin 8 more items (12 total) and verify sticky cap + pinned scrolling still shows results and cursor.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlU})
+	for i := 0; i < 8; i++ {
+		pinCnt := m.pinnedCount()
+		m.cursor = pinCnt
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyTab})
+	}
+	m = typeQuery(m, "dataset")
+	view := m.View()
+	if !strings.Contains(view, "PINNED SELECTED") || !strings.Contains(view, "showing ") || !strings.Contains(view, "RESULTS") {
+		t.Fatalf("expected sticky pinned overflow indicator + visible RESULTS section:\n%s", view)
+	}
+	// Move cursor all the way up through all 12 pinned items and verify cursor stays visible on every single step.
+	for step := 0; step < 15; step++ {
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyUp})
+		if !strings.Contains(m.View(), "▸") {
+			t.Fatalf("overflow up step %d: cursor disappeared (cursor=%d pinScroll=%d)", step, m.cursor, m.pinnedScroll)
+		}
+	}
+}
+
+// TestPickerLiveModePinnedNeverHidesOnSearchAndScroll verifies the exact same
+// sticky pinned behavior in live daemon mode across periodic daemon poll ticks.
+func TestPickerLiveModePinnedNeverHidesOnSearchAndScroll(t *testing.T) {
+	entries := makeCatalogEntries(32)
+	dc := daemon.NewClient(t.TempDir())
+	health := &daemon.HealthStatus{PID: 1001, ListenPort: 51413, ActiveJobs: 2, TotalJobs: 2}
+	m := newPickerModel(entries, PickerConfig{OutDir: "/tmp/out"}, dc, health)
+	m.width = 120
+	m.height = 30
+
+	// Simulate 2 active pinned daemon jobs.
+	pinned0 := entries[0]
+	pinned1 := entries[5]
+	_, name0 := index.SplitPath(pinned0.Path)
+	_, name1 := index.SplitPath(pinned1.Path)
+
+	jobs := []daemon.JobStatus{
+		{
+			ID:            "job-1",
+			State:         daemon.JobDownloading,
+			OutDir:        "/tmp/out",
+			SelectedCount: 1,
+			Percent:       35.0,
+			RateBytesPerS: 2_500_000,
+			ActivePeers:   8,
+			Groups: []index.Group{{
+				TorrentPath: pinned0.TorrentPath,
+				TorrentName: pinned0.TorrentName,
+				Indices:     []int{pinned0.Index},
+				Files:       []string{pinned0.Path},
+			}},
+		},
+		{
+			ID:            "job-2",
+			State:         daemon.JobCompleted,
+			OutDir:        "/tmp/out",
+			SelectedCount: 1,
+			Percent:       100.0,
+			Groups: []index.Group{{
+				TorrentPath: pinned1.TorrentPath,
+				TorrentName: pinned1.TorrentName,
+				Indices:     []int{pinned1.Index},
+				Files:       []string{pinned1.Path},
+			}},
+		},
+	}
+	m.applyDaemonSnapshot(health, jobs)
+
+	for round, q := range []string{"astronomy", "genomics", "climate", "ocean"} {
+		m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlU})
+		m = typeQuery(m, q)
+
+		// Scroll down past the viewport and simulate periodic daemon poll ticks mid-scroll.
+		for step := 0; step < 7; step++ {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyDown})
+			if step%2 == 0 {
+				jobs[0].Percent += 1.0
+				updated, _ := m.Update(livePollMsg{health: health, jobs: jobs})
+				m = updated.(pickerModel)
+			}
+			view := m.View()
+			if !strings.Contains(view, "PINNED LIVE TRANSFERS") || !strings.Contains(view, name0) || !strings.Contains(view, name1) {
+				t.Fatalf("live round %d down #%d: pinned transfers disappeared!\n%s", round, step+1, view)
+			}
+			if !strings.Contains(view, "▸") {
+				t.Fatalf("live round %d down #%d: cursor disappeared!", round, step+1)
+			}
+		}
+
+		// Move back up and start a new search.
+		for step := 0; step < 5; step++ {
+			m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyUp})
+			view := m.View()
+			if !strings.Contains(view, name0) || !strings.Contains(view, name1) {
+				t.Fatalf("live round %d up #%d: pinned transfers disappeared!\n%s", round, step+1, view)
+			}
+		}
 	}
 }
