@@ -16,7 +16,7 @@
           pkgs = import nixpkgs {inherit system;};
           inherit system;
         });
-    version = "0.3.0";
+    version = "0.3.1";
   in {
     devShells = forEachSupportedSystem ({pkgs, ...}: {
       default = pkgs.mkShell {

@@ -109,6 +109,15 @@ func TestFilterEntriesMultiTokenAndRegex(t *testing.T) {
 		t.Fatalf("expected only 0:1, got %+v", got)
 	}
 
+	// Bare "!" token while user is mid-typing must not hide matching entries.
+	got, err = FilterEntries(entries, "climate !", "")
+	if err != nil {
+		t.Fatalf("FilterEntries bare bang: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 climate entries with bare '!', got %d", len(got))
+	}
+
 	// Regex filter.
 	got, err = FilterEntries(entries, "", `\.parquet$`)
 	if err != nil {
@@ -143,8 +152,23 @@ func TestSortEntries(t *testing.T) {
 	if byAsc[0].ID != "0:2" || byAsc[1].ID != "0:1" || byAsc[2].ID != "0:3" {
 		t.Errorf("unexpected SortSizeAsc order: %+v", byAsc)
 	}
+	for tcName, want := range map[string]SortOrder{
+		"":          SortDefault,
+		"default":   SortDefault,
+		"name":      SortName,
+		"size-desc": SortSizeDesc,
+		"size-asc":  SortSizeAsc,
+	} {
+		got, err := ParseSortOrder(tcName)
+		if err != nil || got != want {
+			t.Errorf("ParseSortOrder(%q) = (%v, %v), want (%v, nil)", tcName, got, err, want)
+		}
+	}
 	if _, err := ParseSortOrder("bogus"); err == nil {
 		t.Error("expected error for bogus sort order")
+	}
+	if got, err := IndexTorrents(nil); err != nil || got != nil {
+		t.Errorf("IndexTorrents(nil) = (%v, %v), want (nil, nil)", got, err)
 	}
 }
 
@@ -197,6 +221,21 @@ func TestReadEntriesFromStdin(t *testing.T) {
 		t.Fatalf("ListResult wrapper parse failed: len=%d err=%v", len(got), err)
 	}
 
+	// ListResult wrapper with zero matches must succeed cleanly with 0 entries.
+	emptyListWrapper := "{\n  \"total_indexed\": 4,\n  \"matched\": 0,\n  \"returned\": 0,\n  \"total_bytes\": 0,\n  \"entries\": []\n}\n"
+	got, err = ReadEntriesFromStdin(strings.NewReader(emptyListWrapper))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty ListResult wrapper failed: len=%d err=%v", len(got), err)
+	}
+
+	// Malformed JSON array and malformed NDJSON must fail.
+	if _, err := ReadEntriesFromStdin(strings.NewReader(`[not json`)); err == nil {
+		t.Fatal("expected error for malformed JSON array")
+	}
+	if _, err := ReadEntriesFromStdin(strings.NewReader(`{not json`)); err == nil {
+		t.Fatal("expected error for malformed NDJSON")
+	}
+
 	// Empty stdin returns nil, nil.
 	got, err = ReadEntriesFromStdin(strings.NewReader("   \n"))
 	if err != nil || len(got) != 0 {
@@ -245,6 +284,10 @@ func TestResolveDestPathSanitization(t *testing.T) {
 		{"../../../etc/passwd", false, filepath.Join(outDir, "etc", "passwd")},
 		{"/leading/slash/file.bin", false, filepath.Join(outDir, "leading", "slash", "file.bin")},
 		{`win\dir\file.dat`, false, filepath.Join(outDir, "win", "dir", "file.dat")},
+		{"/", false, filepath.Join(outDir, "file")},
+		{".", false, filepath.Join(outDir, "file")},
+		{"..", false, filepath.Join(outDir, "file")},
+		{"../../../", true, filepath.Join(outDir, "file")},
 	}
 	for _, tc := range cases {
 		got := ResolveDestPath(outDir, tc.in, tc.flatten)

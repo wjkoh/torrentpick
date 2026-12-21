@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -457,5 +459,273 @@ func TestAppNarrowTerminalWidthClamping(t *testing.T) {
 		updated, _ := m.Update(tea.WindowSizeMsg{Width: w, Height: 22})
 		m = updated.(appModel)
 		assertWidthFits(t, m.View(), w)
+	}
+}
+
+func TestAppSeedingPausedFailedStatesAndHelpers(t *testing.T) {
+	dc := daemon.NewClient(t.TempDir())
+	health := &daemon.HealthStatus{PID: 99, ListenPort: 51413, ActiveJobs: 2, TotalJobs: 4}
+	m := newAppModel(nil, PickerConfig{}, dc, health)
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 92, Height: 26})
+	m = updated.(appModel)
+
+	// Empty transfers view.
+	emptyView := m.View()
+	assertWidthFits(t, emptyView, m.width)
+	if !strings.Contains(emptyView, "No transfers in daemon") {
+		t.Errorf("expected empty transfers hint:\n%s", emptyView)
+	}
+
+	m.applyDaemonSnapshot(health, []daemon.JobStatus{
+		{
+			ID:             "job-1",
+			State:          daemon.JobSeeding,
+			TotalBytes:     100 * 1024 * 1024,
+			CompletedBytes: 100 * 1024 * 1024,
+			Ratio:          12.5,
+			SeedRatio:      20.0,
+			SeedTime:       120,
+			SeedElapsedSec: 600,
+			UploadRateBPS:  1_200_000,
+			ActivePeers:    3,
+			Groups:         []index.Group{{TorrentName: "OpenClimate_2026", Files: []string{"climate_long_dataset_name.parquet"}}},
+		},
+		{
+			ID:         "job-2",
+			State:      daemon.JobPaused,
+			Percent:    45,
+			TotalBytes: 50 * 1024 * 1024,
+			Groups:     []index.Group{{TorrentName: "Ocean", Files: []string{"a.bin", "b.bin"}}},
+		},
+		{
+			ID:         "job-3",
+			State:      daemon.JobFailed,
+			TotalBytes: 1024,
+			Error:      "disk full",
+			Groups:     []index.Group{{TorrentName: "Broken"}},
+		},
+	})
+
+	view := m.View()
+	assertWidthFits(t, view, m.width)
+	if !strings.Contains(view, "[↑12.5x]") || !strings.Contains(view, "saved · seeding") {
+		t.Errorf("expected seeding badge and line-2 stats:\n%s", view)
+	}
+	if !strings.Contains(view, "paused") || !strings.Contains(view, "error: disk full") {
+		t.Errorf("expected paused and failed rows:\n%s", view)
+	}
+
+	// Navigation keys: Mouse wheel, PgUp, PgDn, Home, End, Left, Right, Space.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyPgDown})
+	if m.cursor != 2 {
+		t.Fatalf("expected cursor 2 after PgDown, got %d", m.cursor)
+	}
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyHome})
+	if m.cursor != 0 {
+		t.Fatalf("expected cursor 0 after Home, got %d", m.cursor)
+	}
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEnd})
+	if m.cursor != 2 {
+		t.Fatalf("expected cursor 2 after End, got %d", m.cursor)
+	}
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyPgUp})
+	if m.cursor != 0 {
+		t.Fatalf("expected cursor 0 after PgUp, got %d", m.cursor)
+	}
+	updated, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelDown})
+	m = updated.(appModel)
+	if m.cursor != 1 {
+		t.Fatalf("expected cursor 1 after wheel down, got %d", m.cursor)
+	}
+	updated, _ = m.Update(tea.MouseMsg{Button: tea.MouseButtonWheelUp})
+	m = updated.(appModel)
+	if m.cursor != 0 {
+		t.Fatalf("expected cursor 0 after wheel up, got %d", m.cursor)
+	}
+
+	// Poll / Action error handling + Init + liveTickMsg.
+	if cmd := m.Init(); cmd == nil {
+		t.Fatal("expected Init to return tick cmd in live mode")
+	}
+	updated, tickCmd := m.Update(liveTickMsg(time.Now()))
+	m = updated.(appModel)
+	if tickCmd == nil {
+		t.Fatal("expected liveTickMsg to schedule poll+tick")
+	}
+	updated, _ = m.Update(livePollMsg{err: errors.New("socket closed")})
+	m = updated.(appModel)
+	if !strings.Contains(m.notice, "daemon poll error") {
+		t.Fatalf("expected poll error notice, got %q", m.notice)
+	}
+	updated, _ = m.Update(liveActionMsg{err: errors.New("boom")})
+	m = updated.(appModel)
+	if !strings.Contains(m.notice, "error: boom") {
+		t.Fatalf("expected action error notice, got %q", m.notice)
+	}
+
+	// Helper edge cases.
+	for _, sm := range []sortMode{sortDefault, sortNameAsc, sortSizeDesc, sortSizeAsc, sortMode(99)} {
+		if sm.Label() == "" {
+			t.Errorf("empty Label for sortMode %d", sm)
+		}
+	}
+	if got := truncateFront("abcdef", 0); got != "" {
+		t.Errorf("truncateFront(0) = %q", got)
+	}
+	if got := truncateFront("abcdef", 2); got != "ef" {
+		t.Errorf("truncateFront(2) = %q", got)
+	}
+	if got := truncateRight("abcdef", 0); got != "" {
+		t.Errorf("truncateRight(0) = %q", got)
+	}
+	if got := truncateRight("abcdef", 1); got != "a" {
+		t.Errorf("truncateRight(1) = %q, want 'a'", got)
+	}
+	if got := truncateRight("abcdef", 4); got != "abc…" {
+		t.Errorf("truncateRight(4) = %q", got)
+	}
+	if got := formatDurationShort(0); got != "0m" {
+		t.Errorf("formatDurationShort(0) = %q", got)
+	}
+	if got := formatDurationShort(30 * time.Second); got != "1m" {
+		t.Errorf("formatDurationShort(30s) = %q", got)
+	}
+	if got := formatDurationShort(2 * time.Hour); got != "2h" {
+		t.Errorf("formatDurationShort(2h) = %q", got)
+	}
+	if got := formatDurationShort(2*time.Hour + 15*time.Minute); got != "2h15m" {
+		t.Errorf("formatDurationShort(2h15m) = %q", got)
+	}
+	if got := formatDurationShort(72 * time.Hour); got != "3d" {
+		t.Errorf("formatDurationShort(72h) = %q", got)
+	}
+	if got := formatDurationShort(75 * time.Hour); got != "3d3h" {
+		t.Errorf("formatDurationShort(75h) = %q", got)
+	}
+	_ = renderProgressBar(-5, 10)
+	_ = renderProgressBar(150, 10)
+	if lines := wrapText("abcdefghijklmnop", 4, 4); len(lines) < 2 {
+		t.Errorf("expected wrapped lines, got %v", lines)
+	}
+
+	var buf bytes.Buffer
+	printDetachSummary(&buf, m)
+	if !strings.Contains(buf.String(), "Detached from torrentpick daemon") {
+		t.Errorf("unexpected detach summary: %s", buf.String())
+	}
+	buf.Reset()
+	m.stopDaemonOnEnd = true
+	printDetachSummary(&buf, m)
+	if !strings.Contains(buf.String(), "Stopped torrentpick daemon") {
+		t.Errorf("unexpected stop summary: %s", buf.String())
+	}
+}
+
+func TestAppLivePauseResumeRemoveAndStopDaemon(t *testing.T) {
+	swarm := testutil.NewLocalSwarm(t)
+	defer swarm.Close()
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	outDir := filepath.Join(t.TempDir(), "out")
+	d, err := daemon.New(daemon.Config{StateDir: stateDir, LogLevel: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Start(ctx) }()
+
+	dc := daemon.NewClient(stateDir)
+	deadline := time.Now().Add(5 * time.Second)
+	var health *daemon.HealthStatus
+	for {
+		if h, err := dc.Health(); err == nil {
+			health = h
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon failed to start")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	entries, err := index.IndexTorrents([]string{swarm.BundleBPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newAppModel(entries, PickerConfig{OutDir: outDir, SeedRatio: 2.0, SeedTime: 60, SkipExisting: true}, dc, health)
+
+	// Start via Ctrl+A batch submit.
+	m, cmd := sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlA})
+	if cmd == nil {
+		t.Fatal("expected Ctrl+A to return batch submit cmd")
+	}
+	updated, pollCmd := m.Update(cmd())
+	m = updated.(appModel)
+	if pollCmd != nil {
+		updated, _ = m.Update(pollCmd())
+		m = updated.(appModel)
+	}
+
+	// Wait until job enters seeding (or downloading), pause via Enter on transfer row, resume via Enter, remove via Ctrl+D.
+	if len(m.jobs) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(m.jobs))
+	}
+	m.cursor = 0 // transfer row
+	m, toggleCmd := sendKey(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if toggleCmd == nil {
+		t.Fatal("expected Enter on active transfer to return pause cmd")
+	}
+	updated, pollCmd = m.Update(toggleCmd())
+	m = updated.(appModel)
+	if pollCmd != nil {
+		updated, _ = m.Update(pollCmd())
+		m = updated.(appModel)
+	}
+	if len(m.jobs) != 1 || m.jobs[0].State != daemon.JobPaused {
+		t.Fatalf("expected paused job after Enter, got %+v", m.jobs)
+	}
+
+	// Resume via Tab on paused transfer.
+	m, resumeCmd := sendKey(m, tea.KeyMsg{Type: tea.KeyTab})
+	if resumeCmd == nil {
+		t.Fatal("expected Tab on paused transfer to return resume cmd")
+	}
+	updated, pollCmd = m.Update(resumeCmd())
+	m = updated.(appModel)
+	if pollCmd != nil {
+		updated, _ = m.Update(pollCmd())
+		m = updated.(appModel)
+	}
+
+	// Remove via Ctrl+D.
+	m, rmCmd := sendKey(m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if rmCmd == nil {
+		t.Fatal("expected Ctrl+D on transfer to return remove cmd")
+	}
+	updated, pollCmd = m.Update(rmCmd())
+	m = updated.(appModel)
+	if pollCmd != nil {
+		updated, _ = m.Update(pollCmd())
+		m = updated.(appModel)
+	}
+	if len(m.jobs) != 0 {
+		t.Fatalf("expected 0 jobs after Ctrl+D remove, got %d", len(m.jobs))
+	}
+
+	// Open quit modal and press 'k' to stop daemon cleanly.
+	m, _ = sendKey(m, tea.KeyMsg{Type: tea.KeyEsc})
+	m, quitCmd := sendKey(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if !m.stopDaemonOnEnd || quitCmd == nil {
+		t.Fatal("expected 'k' in quit modal to stop daemon and quit")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon.Start error after modal stop: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit after modal 'k'")
 	}
 }

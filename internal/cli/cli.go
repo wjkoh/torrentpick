@@ -139,6 +139,10 @@ func runVersion(args []string, version string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("torrentpick version", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON version object")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: torrentpick version [flags]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
@@ -187,6 +191,9 @@ func runList(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() == 0 {
 		return emitErr(stdout, stderr, jsonOut, ExitUsage, "at least one .torrent file or directory is required")
+	}
+	if limit < 0 {
+		return emitErr(stdout, stderr, jsonOut, ExitUsage, "--limit must be >= 0")
 	}
 
 	sortOrder, err := index.ParseSortOrder(sortStr)
@@ -274,7 +281,7 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 	fs.Float64Var(&cfg.SeedRatio, "seed-ratio", daemon.DefaultSeedRatio, "Target upload ratio in daemon mode (default 2.0; 0 disables or in --standalone)")
 	fs.IntVar(&cfg.SeedTime, "seed-time", daemon.DefaultSeedTime, "Max minutes to seed after completion (default 4320 = 72h; 0 disables unless --seed-ratio is set)")
 	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Plan selection and emit targets without downloading")
-	fs.BoolVar(&cfg.NoTUI, "no-tui", false, "Use simple line-based terminal picker instead of split-pane TUI")
+	fs.BoolVar(&cfg.NoTUI, "no-tui", false, "Use simple line-based terminal picker instead of interactive TUI")
 	fs.BoolVar(&cfg.JSONOutput, "json", false, "Emit structured JSON summary on stdout")
 	fs.BoolVar(&cfg.ProgressJSON, "progress-ndjson", false, "Emit periodic NDJSON progress events to stderr")
 	fs.IntVar(&cfg.MaxFiles, "max-files", 50, "Safety cap on matched files in non-interactive mode (0 disables)")
@@ -296,6 +303,9 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 			return ExitOK
 		}
 		return ExitUsage
+	}
+	if err := validateDownloadFlags(cfg); err != nil {
+		return emitErr(stdout, stderr, cfg.JSONOutput, ExitUsage, err.Error())
 	}
 
 	seedRatioSet := false
@@ -493,7 +503,7 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 			if cfg.Wait {
 				fmt.Fprintf(stderr, "Daemon job %s finished (%s).\n", job.ID, job.State)
 			} else {
-				fmt.Fprintf(stderr, "Submitted %s to daemon (%d file(s) -> %s).\nRun 'torrentpick watch' or 'torrentpick status' to monitor.\n",
+				fmt.Fprintf(stderr, "Submitted %s to daemon (%d file(s) -> %s).\nRun 'torrentpick' or 'torrentpick status' to monitor.\n",
 					job.ID, job.SelectedCount, job.OutDir)
 			}
 			return ExitOK
@@ -504,6 +514,8 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 		return emitErr(stdout, stderr, cfg.JSONOutput, ExitRuntime, fmt.Sprintf("creating output dir %s: %v", outDir, err))
 	}
 
+	fgSeedRatio, fgSeedTime := resolveForegroundSeeding(cfg, seedRatioSet, seedTimeSet)
+
 	start := time.Now()
 	if !cfg.JSONOutput {
 		fmt.Fprintf(stderr, "\nDownloading %d file(s) (%s) across %d torrent(s) -> %s\n",
@@ -512,8 +524,8 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 
 	if err := engine.ExecuteDownloads(ctx, outDir, groups, engine.Options{
 		Flatten:      cfg.Flatten,
-		SeedTime:     cfg.SeedTime,
-		SeedRatio:    cfg.SeedRatio,
+		SeedTime:     fgSeedTime,
+		SeedRatio:    fgSeedRatio,
 		MaxConns:     cfg.MaxConns,
 		ListenPort:   cfg.ListenPort,
 		NoUpload:     cfg.NoUpload,
@@ -565,6 +577,12 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 			return ExitOK
 		}
 		return ExitUsage
+	}
+	if cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
+		return emitErr(stdout, stderr, jsonOut, ExitUsage, "--port must be between 0 and 65535")
+	}
+	if cfg.MaxConns < 0 {
+		return emitErr(stdout, stderr, jsonOut, ExitUsage, "--max-conns must be >= 0")
 	}
 
 	if stopNow {
@@ -876,6 +894,7 @@ func pickInteractiveFallback(ctx context.Context, entries []index.Entry, cfg dow
 			OutDir:       cfg.OutDir,
 			Flatten:      cfg.Flatten,
 			SeedTime:     cfg.SeedTime,
+			SeedRatio:    cfg.SeedRatio,
 			SkipExisting: cfg.SkipExisting,
 		}, stdin, stderr)
 	}
@@ -923,7 +942,7 @@ func pickLineMode(entries []index.Entry, initialQuery string, stdin io.Reader, s
 
 		fmt.Fprintf(stderr, "Command (/search, numbers like 1,3-5 to toggle, 'go' to download, 'q' to quit): ")
 		line, err := reader.ReadString('\n')
-		if err != nil {
+		if err != nil && line == "" {
 			return nil, tui.ErrCancelled
 		}
 		cmd := strings.TrimSpace(line)
@@ -959,6 +978,43 @@ func pickLineMode(entries []index.Entry, initialQuery string, stdin io.Reader, s
 			}
 		}
 	}
+}
+
+func validateDownloadFlags(cfg downloadFlags) error {
+	if cfg.MaxFiles < 0 {
+		return fmt.Errorf("--max-files must be >= 0")
+	}
+	if cfg.MaxBytesGB < 0 {
+		return fmt.Errorf("--max-bytes-gb must be >= 0")
+	}
+	if cfg.SeedRatio < 0 {
+		return fmt.Errorf("--seed-ratio must be >= 0")
+	}
+	if cfg.SeedTime < 0 {
+		return fmt.Errorf("--seed-time must be >= 0")
+	}
+	if cfg.MaxConns < 0 {
+		return fmt.Errorf("--max-conns must be >= 0")
+	}
+	if cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
+		return fmt.Errorf("--port must be between 0 and 65535")
+	}
+	return nil
+}
+
+func resolveForegroundSeeding(cfg downloadFlags, seedRatioSet, seedTimeSet bool) (float64, int) {
+	if cfg.NoUpload {
+		return 0, 0
+	}
+	ratio := cfg.SeedRatio
+	minutes := cfg.SeedTime
+	if !seedRatioSet {
+		ratio = 0
+	}
+	if !seedTimeSet {
+		minutes = 0
+	}
+	return ratio, minutes
 }
 
 func resolveSeedingFlags(cfg *downloadFlags, seedRatioSet, seedTimeSet bool) {

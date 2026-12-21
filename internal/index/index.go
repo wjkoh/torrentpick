@@ -245,6 +245,9 @@ func ParseTorrentFile(torrentIdx int, torrentPath string) ([]Entry, error) {
 // "!" exclude matching items.
 func MatchTokens(haystackLower string, tokens []string) bool {
 	for _, tok := range tokens {
+		if tok == "!" {
+			continue
+		}
 		if strings.HasPrefix(tok, "!") && len(tok) > 1 {
 			if strings.Contains(haystackLower, tok[1:]) {
 				return false
@@ -401,9 +404,11 @@ func ReadEntriesFromStdin(r io.Reader) ([]Entry, error) {
 		return validateStdinEntries(arr)
 	}
 
-	var listRes ListResult
-	if err := json.Unmarshal(trimmed, &listRes); err == nil && len(listRes.Entries) > 0 {
-		return validateStdinEntries(listRes.Entries)
+	var wrapper struct {
+		Entries *[]Entry `json:"entries"`
+	}
+	if err := json.Unmarshal(trimmed, &wrapper); err == nil && wrapper.Entries != nil {
+		return validateStdinEntries(*wrapper.Entries)
 	}
 
 	var out []Entry
@@ -544,7 +549,14 @@ func ResolveDestPath(outDir, displayPath string, flatten bool) string {
 		}
 	}
 	if flatten || clean == "" || clean == "." {
-		return filepath.Join(outDir, path.Base(normalized))
+		base := path.Base(clean)
+		if base == "" || base == "." || base == ".." || base == "/" {
+			base = path.Base(strings.TrimRight(normalized, "/"))
+		}
+		if base == "" || base == "." || base == ".." || base == "/" {
+			base = "file"
+		}
+		return filepath.Join(outDir, base)
 	}
 	return filepath.Join(outDir, filepath.FromSlash(clean))
 }

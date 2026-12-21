@@ -411,9 +411,9 @@ func ExecuteDownloads(ctx context.Context, outDir string, groups []index.Group, 
 			select {
 			case <-ctx.Done():
 				if !opts.JSONOutput && !opts.ProgressJSON {
-					fmt.Fprintf(stderr, "\n")
+					fmt.Fprintf(stderr, "\nSeeding stopped; all downloaded files are saved.\n")
 				}
-				return ctx.Err()
+				return nil
 			case <-ticker.C:
 			}
 		}

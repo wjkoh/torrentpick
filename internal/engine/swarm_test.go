@@ -138,3 +138,89 @@ func TestExecuteDownloadsFlatten(t *testing.T) {
 	}
 	testutil.AssertNoTempCache(t, outDir)
 }
+
+func TestExecuteDownloadsValidationAndErrors(t *testing.T) {
+	swarm := testutil.NewLocalSwarm(t)
+	defer swarm.Close()
+
+	outDir := filepath.Join(t.TempDir(), "err-out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Missing torrent file returns error.
+	err := engine.ExecuteDownloads(ctx, outDir, []index.Group{{
+		TorrentPath: "/nonexistent/missing.torrent",
+		Indices:     []int{1},
+	}}, engine.Options{JSONOutput: true}, &stderr)
+	if err == nil {
+		t.Fatal("expected error for missing torrent file")
+	}
+
+	// Out-of-range file index returns error.
+	err = engine.ExecuteDownloads(ctx, outDir, []index.Group{{
+		TorrentPath: swarm.BundleBPath,
+		TorrentName: "license_cc_by.txt",
+		Indices:     []int{99},
+	}}, engine.Options{SkipExisting: true, JSONOutput: true}, &stderr)
+	if err == nil {
+		t.Fatal("expected error for out-of-range file index")
+	}
+}
+
+func TestExecuteDownloadsStandaloneSeedRatio(t *testing.T) {
+	swarm := testutil.NewLocalSwarm(t)
+	defer swarm.Close()
+
+	entries, err := index.IndexTorrents([]string{swarm.BundleBPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(t.TempDir(), "seed-out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Download with SeedRatio=1.0 and cancel shortly after file is extracted to confirm
+	// standalone enters seeding cleanly after saving and preserves no corrupt file.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var stderr bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- engine.ExecuteDownloads(ctx, outDir, index.GroupSelected(entries), engine.Options{
+			SeedRatio:    1.0,
+			SeedTime:     5,
+			SkipExisting: true,
+		}, &stderr)
+	}()
+
+	dst := filepath.Join(outDir, "license_cc_by.txt")
+	deadline := time.Now().Add(12 * time.Second)
+	for {
+		if st, err := os.Stat(dst); err == nil && st.Size() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("timed out waiting for standalone file save during seeding; stderr=%s", stderr.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := testutil.FileSHA256(t, dst); got != swarm.ExpectedSHA["license_cc_by.txt"] {
+		cancel()
+		t.Fatalf("saved file hash mismatch during seeding")
+	}
+
+	// Cancel seeding loop cleanly — saved file and cleaned temp cache must remain intact.
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("expected clean exit on cancelled seeding loop, got %v", err)
+	}
+	testutil.AssertNoTempCache(t, outDir)
+}

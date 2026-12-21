@@ -1258,6 +1258,7 @@ func (m appModel) renderTransferRow(j daemon.JobStatus, active bool, contentW in
 	}
 
 	const prefixW = 2 + 7 + 1 // "▸ " + 7-col badge + " "
+	actualPrefixW := 2 + max(7, badgePlainW) + 1
 	indent := strings.Repeat(" ", prefixW)
 	name := jobDisplayName(j)
 	sizeStr := index.FormatBytes(j.TotalBytes)
@@ -1269,9 +1270,9 @@ func (m appModel) renderTransferRow(j daemon.JobStatus, active bool, contentW in
 		sizeStyle = styleSizeHi
 	}
 
-	nameBudget := max(16, contentW-prefixW-len(sizeStr)-2)
+	nameBudget := max(16, contentW-actualPrefixW-len(sizeStr)-2)
 	dispName := truncateFront(name, nameBudget)
-	gap := max(2, contentW-prefixW-lipgloss.Width(dispName)-len(sizeStr))
+	gap := max(2, contentW-actualPrefixW-lipgloss.Width(dispName)-len(sizeStr))
 	line1 := fmt.Sprintf("%s%s %s%s%s", ptr, formatBadgeCol(badgeStyled, badgePlainW), nameStyle.Render(dispName), strings.Repeat(" ", gap), sizeStyle.Render(sizeStr))
 	if active {
 		line1 = styleRowBg.Width(contentW).Render(line1)
@@ -1445,8 +1446,11 @@ func truncateRight(s string, maxRunes int) string {
 		return ""
 	}
 	runes := []rune(s)
-	if len(runes) <= maxRunes || maxRunes <= 1 {
+	if len(runes) <= maxRunes {
 		return s
+	}
+	if maxRunes == 1 {
+		return string(runes[:1])
 	}
 	return string(runes[:maxRunes-1]) + "…"
 }
@@ -1491,6 +1495,9 @@ func formatDurationShort(d time.Duration) string {
 		return fmt.Sprintf("%dd%dh", days, remH)
 	}
 	if h > 0 {
+		if m == 0 {
+			return fmt.Sprintf("%dh", h)
+		}
 		return fmt.Sprintf("%dh%dm", h, m)
 	}
 	return fmt.Sprintf("%dm", max(1, m))

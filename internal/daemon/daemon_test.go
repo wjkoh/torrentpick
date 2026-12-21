@@ -355,3 +355,173 @@ func TestDaemonSeedingUntilRatioReachedAndPrunesCache(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+func TestDaemonSeedingResumesAcrossRestartAndDeletePrunesCache(t *testing.T) {
+	swarm := testutil.NewLocalSwarm(t)
+	defer swarm.Close()
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	outDir := filepath.Join(t.TempDir(), "downloads")
+	_, client, stop := startTestDaemon(t, stateDir)
+
+	entries, err := index.IndexTorrents([]string{swarm.BundleBPath})
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+
+	// Submit with SeedRatio=2.0 -> enters JobSeeding after saving file.
+	job, err := client.SubmitJob(daemon.SubmitJobRequest{
+		OutDir:       outDir,
+		SeedRatio:    2.0,
+		SeedTime:     60,
+		SkipExisting: true,
+		Groups:       index.GroupSelected(entries),
+	})
+	if err != nil {
+		stop()
+		t.Fatalf("SubmitJob: %v", err)
+	}
+	waitJobState(t, client, job.ID, daemon.JobSeeding, 20*time.Second)
+
+	// Verify cache exists while seeding.
+	cachePath := filepath.Join(stateDir, "cache", "license_cc_by.txt")
+	if _, err := os.Stat(cachePath); err != nil {
+		stop()
+		t.Fatalf("expected cache file while seeding: %v", err)
+	}
+
+	// Restart daemon while job is seeding -> must resume back into JobSeeding, NOT drop to JobCompleted with 0 bytes!
+	stop()
+	_, client2, stop2 := startTestDaemon(t, stateDir)
+	defer stop2()
+
+	resumed := waitJobState(t, client2, job.ID, daemon.JobSeeding, 15*time.Second)
+	if resumed.TotalBytes == 0 {
+		t.Fatalf("expected resumed seeding job to preserve TotalBytes > 0, got %+v", resumed)
+	}
+
+	// Pause the seeding job (cache must stay for future resume), then delete it -> cache MUST be pruned!
+	if _, err := client2.PauseJob(job.ID); err != nil {
+		t.Fatalf("PauseJob: %v", err)
+	}
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("expected cache to remain while paused: %v", err)
+	}
+	if err := client2.DeleteJob(job.ID); err != nil {
+		t.Fatalf("DeleteJob: %v", err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected cache file to be pruned when paused job is deleted")
+	}
+}
+
+func TestDaemonAPIValidationShutdownAndErrors(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	// DefaultStateDir honors TORRENTPICK_STATE_DIR and XDG_STATE_HOME.
+	t.Setenv("TORRENTPICK_STATE_DIR", "/tmp/custom-tp-state")
+	if got := daemon.DefaultStateDir(); got != "/tmp/custom-tp-state" {
+		t.Fatalf("DefaultStateDir env override = %q", got)
+	}
+	t.Setenv("TORRENTPICK_STATE_DIR", "")
+	t.Setenv("XDG_STATE_HOME", "/tmp/xdg-state")
+	if got := daemon.DefaultStateDir(); got != filepath.Join("/tmp/xdg-state", "torrentpick") {
+		t.Fatalf("DefaultStateDir XDG = %q", got)
+	}
+
+	// Probe fails when no daemon is running.
+	if _, err := daemon.Probe(stateDir); err == nil {
+		t.Fatal("expected Probe error before daemon starts")
+	}
+
+	d, err := daemon.New(daemon.Config{StateDir: stateDir, LogLevel: "debug"})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if d.StateDir() != stateDir || d.SocketPath() == "" {
+		t.Fatalf("unexpected StateDir=%q SocketPath=%q", d.StateDir(), d.SocketPath())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.Start(ctx) }()
+
+	client := daemon.NewClient(stateDir)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := daemon.Probe(stateDir); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("daemon failed to become healthy")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Invalid SubmitJob requests must be rejected with HTTP 400.
+	badReqs := []daemon.SubmitJobRequest{
+		{OutDir: "", Groups: []index.Group{{TorrentPath: "/a.torrent", Indices: []int{1}}}},
+		{OutDir: "/tmp/out", Groups: nil},
+		{OutDir: "/tmp/out", SeedTime: -1, Groups: []index.Group{{TorrentPath: "/a.torrent", Indices: []int{1}}}},
+		{OutDir: "/tmp/out", SeedRatio: -0.5, Groups: []index.Group{{TorrentPath: "/a.torrent", Indices: []int{1}}}},
+		{OutDir: "/tmp/out", Groups: []index.Group{{TorrentPath: "", Indices: []int{1}}}},
+		{OutDir: "/tmp/out", Groups: []index.Group{{TorrentPath: "/a.torrent", Indices: nil}}},
+		{OutDir: "/tmp/out", Groups: []index.Group{{TorrentPath: "/a.torrent", Indices: []int{0}}}},
+	}
+	for i, req := range badReqs {
+		if _, err := client.SubmitJob(req); err == nil {
+			t.Errorf("bad request #%d unexpectedly succeeded", i)
+		}
+	}
+
+	// Unknown job IDs return errors.
+	if _, err := client.GetJob("job-999"); err == nil {
+		t.Error("expected 404 on unknown GetJob")
+	}
+	if _, err := client.PauseJob("job-999"); err == nil {
+		t.Error("expected 404 on unknown PauseJob")
+	}
+	if _, err := client.ResumeJob("job-999"); err == nil {
+		t.Error("expected 404 on unknown ResumeJob")
+	}
+	if err := client.DeleteJob("job-999"); err == nil {
+		t.Error("expected 404 on unknown DeleteJob")
+	}
+	if _, err := client.DeleteJobsByState("bogus"); err == nil {
+		t.Error("expected 400 on invalid DeleteJobsByState")
+	}
+
+	// Job referencing a missing .torrent transitions cleanly to JobFailed.
+	badJob, err := client.SubmitJob(daemon.SubmitJobRequest{
+		OutDir: filepath.Join(t.TempDir(), "out"),
+		Groups: []index.Group{{TorrentPath: "/nonexistent/file.torrent", Indices: []int{1}}},
+	})
+	if err != nil {
+		t.Fatalf("SubmitJob missing torrent: %v", err)
+	}
+	failed := waitJobState(t, client, badJob.ID, daemon.JobFailed, 5*time.Second)
+	if failed.Error == "" {
+		t.Fatal("expected non-empty error message on JobFailed")
+	}
+
+	// Bulk delete state=all clears remaining jobs.
+	deleted, err := client.DeleteJobsByState("all")
+	if err != nil || len(deleted) != 1 {
+		t.Fatalf("DeleteJobsByState(all) = (%v, %v)", deleted, err)
+	}
+
+	// Graceful API shutdown terminates Start() cleanly.
+	if err := client.Shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon.Start error after Shutdown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not exit after Shutdown")
+	}
+}

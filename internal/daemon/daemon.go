@@ -174,10 +174,14 @@ type Daemon struct {
 	onceStop sync.Once
 }
 
-// DefaultStateDir returns TORRENTPICK_STATE_DIR or ~/.local/state/torrentpick.
+// DefaultStateDir returns TORRENTPICK_STATE_DIR, $XDG_STATE_HOME/torrentpick,
+// or ~/.local/state/torrentpick.
 func DefaultStateDir() string {
 	if env := strings.TrimSpace(os.Getenv("TORRENTPICK_STATE_DIR")); env != "" {
 		return env
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "torrentpick")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -614,16 +618,34 @@ func (d *Daemon) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: "out_dir and non-empty groups are required", Code: 2})
 		return
 	}
+	if req.SeedTime < 0 || req.SeedRatio < 0 {
+		writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: "seed_time and seed_ratio must be >= 0", Code: 2})
+		return
+	}
+	selectedCount := 0
+	for i, g := range req.Groups {
+		if strings.TrimSpace(g.TorrentPath) == "" {
+			writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: fmt.Sprintf("group %d missing torrent_path", i), Code: 2})
+			return
+		}
+		if len(g.Indices) == 0 {
+			writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: fmt.Sprintf("group %d must specify at least one file index", i), Code: 2})
+			return
+		}
+		for _, idx := range g.Indices {
+			if idx < 1 {
+				writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: fmt.Sprintf("group %d has invalid file index %d (must be >= 1)", i, idx), Code: 2})
+				return
+			}
+		}
+		selectedCount += len(g.Indices)
+	}
 	outDir, err := filepath.Abs(req.OutDir)
 	if err != nil {
 		writeHTTPJSON(w, http.StatusBadRequest, index.ErrorResult{Error: err.Error(), Code: 2})
 		return
 	}
 
-	selectedCount := 0
-	for _, g := range req.Groups {
-		selectedCount += len(g.Indices)
-	}
 	now := time.Now()
 
 	d.mu.Lock()
@@ -733,6 +755,7 @@ func (d *Daemon) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	}
 	cancel := mj.cancel
 	done := mj.done
+	groups := append([]index.Group(nil), mj.status.Groups...)
 	delete(d.jobs, id)
 	_ = d.saveLedgerLocked()
 	d.mu.Unlock()
@@ -746,6 +769,7 @@ func (d *Daemon) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(3 * time.Second):
 		}
 	}
+	d.pruneOrphanedGroups(groups)
 	d.logger.Info("job_deleted", "job_id", id)
 	writeHTTPJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }
@@ -764,11 +788,13 @@ func (d *Daemon) handleBulkDeleteJobs(w http.ResponseWriter, r *http.Request) {
 	var deleted []string
 	var cancels []context.CancelFunc
 	var dones []chan struct{}
+	var removedGroups []index.Group
 	for id, mj := range d.jobs {
 		if stateFilter == "completed" && mj.status.State != JobCompleted {
 			continue
 		}
 		deleted = append(deleted, id)
+		removedGroups = append(removedGroups, mj.status.Groups...)
 		if mj.cancel != nil {
 			cancels = append(cancels, mj.cancel)
 		}
@@ -790,6 +816,7 @@ func (d *Daemon) handleBulkDeleteJobs(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(3 * time.Second):
 		}
 	}
+	d.pruneOrphanedGroups(removedGroups)
 	if deleted == nil {
 		deleted = []string{}
 	}
@@ -867,6 +894,40 @@ func (d *Daemon) pruneCacheDir(cacheName string) {
 	}
 }
 
+func (d *Daemon) pruneOrphanedGroups(groups []index.Group) {
+	seen := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		if g.TorrentPath == "" || seen[g.TorrentPath] {
+			continue
+		}
+		seen[g.TorrentPath] = true
+
+		d.mu.Lock()
+		needed := d.closing || d.torrentStillNeededLocked(g.TorrentPath, "")
+		d.mu.Unlock()
+		if needed {
+			continue
+		}
+
+		mi, err := metainfo.LoadFromFile(g.TorrentPath)
+		if err != nil {
+			continue
+		}
+		info, err := mi.UnmarshalInfo()
+		if err != nil || info.Name == "" {
+			continue
+		}
+		hash := mi.HashInfoBytes()
+
+		d.mu.Lock()
+		canPrune := !d.closing && d.torRefs[hash] == 0 && !d.torrentStillNeededLocked(g.TorrentPath, "")
+		d.mu.Unlock()
+		if canPrune {
+			d.pruneCacheDir(info.Name)
+		}
+	}
+}
+
 func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 	d.mu.Lock()
 	mj, ok := d.jobs[id]
@@ -914,6 +975,7 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 	defer func() {
 		var pruneCandidates []string
 		d.mu.Lock()
+		_, stillExists := d.jobs[id]
 		for _, h := range handles {
 			if h.tor == nil {
 				continue
@@ -929,7 +991,7 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 			if d.torRefs[h.hash] <= 0 {
 				delete(d.torRefs, h.hash)
 				h.tor.Drop()
-				if completedCleanly && h.cacheName != "" && !d.torrentStillNeededLocked(h.torrentPath, id) {
+				if (completedCleanly || (!stillExists && !d.closing)) && h.cacheName != "" && !d.torrentStillNeededLocked(h.torrentPath, id) {
 					pruneCandidates = append(pruneCandidates, h.cacheName)
 				}
 			}
@@ -942,6 +1004,8 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 
 	var totalBytes int64
 	var pendingCount int
+	var seedableBytes int64
+	var seedableCount int
 
 	for gi, g := range st.Groups {
 		mi, err := metainfo.LoadFromFile(g.TorrentPath)
@@ -1035,6 +1099,10 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 			key := fmt.Sprintf("%s:%d", hash.HexString(), idx)
 			if st.SkipExisting {
 				if stat, err := os.Stat(dest); err == nil && stat.Size() == f.Length() {
+					if wantsSeeding && f.Length() > 0 && f.BytesCompleted() >= f.Length() {
+						seedableBytes += f.Length()
+						seedableCount++
+					}
 					h.targets = append(h.targets, &fileRef{
 						index:  idx,
 						key:    key,
@@ -1227,13 +1295,23 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 
 	finalNow := time.Now()
 	_, finalUp, _, _, _, _, finalProgs, _ := buildTelemetry(finalNow)
-	var finalRatio float64
-	if totalBytes > 0 {
-		finalRatio = float64(finalUp) / float64(totalBytes)
+	ratioDenom := totalBytes
+	if ratioDenom == 0 {
+		ratioDenom = seedableBytes
 	}
-	shouldSeed := wantsSeeding && pendingCount > 0 &&
+	var finalRatio float64
+	if ratioDenom > 0 {
+		finalRatio = float64(finalUp) / float64(ratioDenom)
+	}
+	hasSeedableData := pendingCount > 0 || seedableCount > 0
+	shouldSeed := wantsSeeding && hasSeedableData &&
 		!(st.SeedRatio > 0 && finalRatio >= st.SeedRatio) &&
 		!(st.SeedTime > 0 && baseSeedSec >= int64(st.SeedTime)*60)
+
+	displayTotal := totalBytes
+	if displayTotal == 0 && seedableBytes > 0 {
+		displayTotal = seedableBytes
+	}
 
 	d.mu.Lock()
 	if cur, exists := d.jobs[id]; exists {
@@ -1245,7 +1323,8 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 			cur.status.Groups[h.groupIdx].SavedPaths = paths
 		}
 		cur.status.Torrents = finalProgs
-		cur.status.CompletedBytes = totalBytes
+		cur.status.TotalBytes = displayTotal
+		cur.status.CompletedBytes = displayTotal
 		cur.status.UploadedBytes = finalUp
 		cur.status.Ratio = finalRatio
 		cur.status.Percent = 100
@@ -1277,8 +1356,8 @@ func (d *Daemon) runManagedJob(ctx context.Context, id string) {
 			case tickNow := <-ticker.C:
 				_, uploaded, _, upRate, peers, seeders, torProgs, _ := buildTelemetry(tickNow)
 				var ratio float64
-				if totalBytes > 0 {
-					ratio = float64(uploaded) / float64(totalBytes)
+				if ratioDenom > 0 {
+					ratio = float64(uploaded) / float64(ratioDenom)
 				}
 				elapsedSec := baseSeedSec + int64(tickNow.Sub(seedStart).Seconds())
 

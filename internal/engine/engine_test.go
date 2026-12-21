@@ -57,4 +57,16 @@ func TestRateTrackerMovingWindow(t *testing.T) {
 	if d2 < 499_000 || d2 > 501_000 {
 		t.Errorf("expected ~500 KB/s across gap, got %v", d2)
 	}
+
+	// Default window when <= 0 and zero/negative dt handling.
+	rtDefault := NewRateTracker(0)
+	rtDefault.Record(t0, 100, 100)
+	dSame, uSame := rtDefault.Record(t0, 50, 50)
+	if dSame != 0 || uSame != 0 {
+		t.Errorf("expected 0 rates for zero dt, got d=%v u=%v", dSame, uSame)
+	}
+	dNeg, uNeg := rtDefault.Record(t0.Add(time.Second), 20, 20)
+	if dNeg != 0 || uNeg != 0 {
+		t.Errorf("expected clamped 0 rates for negative byte delta, got d=%v u=%v", dNeg, uNeg)
+	}
 }
