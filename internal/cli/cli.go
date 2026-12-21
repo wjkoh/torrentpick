@@ -60,13 +60,13 @@ type downloadFlags struct {
 func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		// When run interactively with no arguments and a daemon is running,
-		// reattach straight into the unified TUI (restoring the last catalog if available).
+		// open the unified TUI directly in live transfers view.
 		if isTerminalReader(stdin) {
 			stateDir := daemon.DefaultStateDir()
 			if health, err := daemon.Probe(stateDir); err == nil {
 				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 				defer stop()
-				if err := reattachLiveTUI(ctx, daemon.NewClient(stateDir), health, "", stdin, stderr); err != nil {
+				if err := tui.RunTransfers(ctx, daemon.NewClient(stateDir), health, stdin, stderr); err != nil {
 					return emitErr(stdout, stderr, false, ExitRuntime, err.Error())
 				}
 				return ExitOK
@@ -106,7 +106,7 @@ func printRootUsage(w io.Writer, version string) {
 
 Interactive TUI:
   torrentpick [flags] <torrent|dir> ...   Search torrents and manage live transfers
-  torrentpick                             Reattach to running daemon (restores last catalog)
+  torrentpick                             View and manage live daemon transfers
 
 Transfers & Daemon:
   torrentpick status [-v | --json | --debug]          Show daemon and transfer status
@@ -359,13 +359,6 @@ func runDownload(args []string, stdin io.Reader, stdout, stderr io.Writer, inter
 				if err != nil {
 					return emitErr(stdout, stderr, cfg.JSONOutput, ExitRuntime, err.Error())
 				}
-				_, _ = dc.SaveSession(daemon.Session{
-					Torrents:     torrents,
-					OutDir:       cfg.OutDir,
-					Flatten:      cfg.Flatten,
-					SeedTime:     cfg.SeedTime,
-					SkipExisting: cfg.SkipExisting,
-				})
 				pickerCfg := tui.PickerConfig{
 					Query:        cfg.Query,
 					OutDir:       cfg.OutDir,
@@ -598,7 +591,11 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON on stdout")
 	fs.BoolVar(&verbose, "v", false, "Show per-torrent and per-file breakdown")
 	fs.BoolVar(&verbose, "verbose", false, "Show per-torrent and per-file breakdown")
-	fs.BoolVar(&debugOut, "debug", false, "Dump raw anacrolix/torrent tracker, peer, and piece status")
+	fs.BoolVar(&debugOut, "debug", false, "Dump raw torrent peer and wire statistics")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: torrentpick status [flags]\n\nShows running daemon health and transfer status.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
@@ -680,14 +677,14 @@ func runStatus(args []string, stdout, stderr io.Writer) int {
 }
 
 func runWatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	var (
-		stateDir string
-		query    string
-	)
+	var stateDir string
 	fs := flag.NewFlagSet("torrentpick watch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&stateDir, "state-dir", daemon.DefaultStateDir(), "Daemon state directory")
-	fs.StringVar(&query, "q", "", "Initial search query when restoring last catalog")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: torrentpick watch [flags]\n\nAlias for running 'torrentpick' with no arguments to view and manage live daemon transfers.\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
@@ -705,43 +702,10 @@ func runWatch(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := reattachLiveTUI(ctx, c, health, query, stdin, stderr); err != nil {
+	if err := tui.RunTransfers(ctx, c, health, stdin, stderr); err != nil {
 		return emitErr(stdout, stderr, false, ExitRuntime, err.Error())
 	}
 	return ExitOK
-}
-
-// reattachLiveTUI restores the daemon's saved torrent catalog (if any .torrent
-// files still exist on disk) so reattaching with bare `torrentpick` lets the
-// user both monitor active transfers and keep searching/adding more files.
-func reattachLiveTUI(ctx context.Context, c *daemon.Client, health *daemon.HealthStatus, query string, stdin io.Reader, stderr io.Writer) error {
-	var entries []index.Entry
-	cfg := tui.PickerConfig{
-		Query:        query,
-		OutDir:       "./downloads",
-		SkipExisting: true,
-	}
-	if sess, err := c.GetSession(); err == nil && sess != nil {
-		if sess.OutDir != "" {
-			cfg.OutDir = sess.OutDir
-		}
-		cfg.Flatten = sess.Flatten
-		cfg.SeedTime = sess.SeedTime
-		cfg.SkipExisting = sess.SkipExisting
-
-		var existing []string
-		for _, tp := range sess.Torrents {
-			if st, statErr := os.Stat(tp); statErr == nil && !st.IsDir() {
-				existing = append(existing, tp)
-			}
-		}
-		if len(existing) > 0 {
-			if indexed, idxErr := index.IndexTorrents(existing); idxErr == nil {
-				entries = indexed
-			}
-		}
-	}
-	return tui.RunLivePicker(ctx, entries, cfg, c, health, stdin, stderr)
 }
 
 func runJobAction(action string, args []string, stdout, stderr io.Writer) int {
@@ -758,6 +722,15 @@ func runJobAction(action string, args []string, stdout, stderr io.Writer) int {
 	if action == "remove" || action == "cancel" {
 		fs.BoolVar(&completed, "completed", false, "Remove all completed jobs")
 		fs.BoolVar(&all, "all", false, "Cancel and remove all jobs")
+		fs.Usage = func() {
+			fmt.Fprintf(stderr, "Usage: torrentpick remove [flags] <job-id | --completed | --all>\n\nRemoves one or more daemon jobs.\n\nFlags:\n")
+			fs.PrintDefaults()
+		}
+	} else {
+		fs.Usage = func() {
+			fmt.Fprintf(stderr, "Usage: torrentpick %s [flags] <job-id>\n\nFlags:\n", action)
+			fs.PrintDefaults()
+		}
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

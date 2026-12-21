@@ -211,7 +211,7 @@ func TestRenderScreenshotSVGs(t *testing.T) {
 	// 2. Centered two-step detach confirmation modal
 	modalModel := liveModel
 	modalModel.confirmQuit = true
-	modalSVG := renderANSIToSVG("torrentpick — Detach UI Confirmation", modalModel.View(), 104)
+	modalSVG := renderANSIToSVG("torrentpick - Detach UI Confirmation", modalModel.View(), 104)
 
 	// 3. Same unified TUI reattached in transfers-only mode (`torrentpick` with no args)
 	transfersModel := newAppModel(nil, PickerConfig{}, dc, health)
@@ -224,8 +224,8 @@ func TestRenderScreenshotSVGs(t *testing.T) {
 
 	for name, content := range map[string]string{
 		"tui-live.svg":       liveSVG,
+		"tui-transfers.svg":  watchSVG,
 		"tui-quit-modal.svg": modalSVG,
-		"tui-watch.svg":      watchSVG,
 	} {
 		if !strings.HasPrefix(content, "<svg ") || !strings.HasSuffix(strings.TrimSpace(content), "</svg>") {
 			t.Fatalf("%s is not valid SVG", name)

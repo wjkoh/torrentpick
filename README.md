@@ -4,113 +4,99 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/wjkoh/torrentpick.svg)](https://pkg.go.dev/github.com/wjkoh/torrentpick)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-`torrentpick` is a pure-Go multi-torrent indexer, unified borderless TUI, and background BitTorrent daemon built for selective downloads from terabyte-scale open archives.
+`torrentpick` is a pure-Go multi-torrent selective downloader with one minimal TUI, an auto-starting background daemon, and an AI-agent JSON CLI.
 
-It ships as a single static binary with zero runtime dependencies. You do not need `aria2c`, `fzf`, Python, or a web UI to pick three datasets out of ten multi-terabyte `.torrent` files.
+Pass `.torrent` files to search and start selective transfers; run bare `torrentpick` with no arguments to view and manage live daemon transfers. It ships as a single `CGO_ENABLED=0` static binary with zero runtime dependencies.
 
 ## Screenshots
 
-### Unified Live TUI
+### Search and Transfer (`torrentpick -o ./out ~/torrents/*.torrent`)
 
-Running `torrentpick -o ./out ~/torrents/*.torrent` auto-starts a detached background daemon. Press `TAB` or `ENTER` on any file to begin downloading immediately and pin live progress above search results.
+Starts a detached background daemon automatically. Press `TAB` or `ENTER` on any file to download immediately and pin live progress above search results.
 
-![torrentpick unified live TUI](docs/screenshots/tui-live.svg)
+![torrentpick live search and transfers](docs/screenshots/tui-live.svg)
 
-### Reattach to Transfers Anytime
+### Live Transfers Only (`torrentpick`)
 
-Running `torrentpick` with no arguments reattaches to your running daemon, automatically restores your last `.torrent` catalog so you can keep searching and adding files, or shows a clean transfers-only view when no catalog was opened yet. Press `→` (or `Space`/`v` in transfers-only mode) to expand per-file progress on multi-file jobs.
+Running `torrentpick` with no arguments opens the exact same interface directly on your active, paused, and completed daemon transfers. Press `Space` or `→` to expand multi-file jobs inline.
 
-![torrentpick transfers view](docs/screenshots/tui-watch.svg)
+![torrentpick live transfers view](docs/screenshots/tui-transfers.svg)
 
-### Two-Step Detach Confirmation
+### Safe Detach Confirmation
 
-Pressing `ESC`, `Ctrl+C`, or `q` opens a centered confirmation dialog so you never lose track of background transfers or forget how to stop the daemon.
+Pressing `ESC`, `Ctrl+C`, or `q` prompts once so background downloads continue uninterrupted when you close the terminal, or lets you stop the daemon immediately with `k`.
 
-![torrentpick quit confirmation modal](docs/screenshots/tui-quit-modal.svg)
+![torrentpick detach confirmation](docs/screenshots/tui-quit-modal.svg)
 
 ## Why torrentpick
 
-- **Pure Go static binary:** Powered by `github.com/anacrolix/torrent` and Bubble Tea with `CGO_ENABLED=0` and zero external tools.
+- **Zero external dependencies:** Pure Go powered by `github.com/anacrolix/torrent` and Bubble Tea. No `aria2c`, `fzf`, Python, or web UI.
 - **Instant multi-torrent search:** Parses `.torrent` bencode metadata concurrently across all CPU cores with multi-word `AND` and `!exclude` filtering.
-- **Unified live TUI and daemon:** Auto-starts a Unix-socket background daemon with persistent `bbolt` piece-level resume and automatic cache pruning after job completion.
-- **Built for terabyte archives:** Raises `RLIMIT_NOFILE` on Unix systems and clears oversized BEP-9 `metadata_size` handshakes above 16 MiB so swarms with tens of thousands of files stay connected.
-- **Agent-first CLI contract:** Structured `--json` and `--ndjson` output, stdin pipelines, `--dry-run` previews, deterministic exit codes, and `--max-files` / `--max-bytes-gb` safety caps.
+- **Background daemon with automatic cleanup:** Persists piece-level resume in `bbolt`, survives terminal or SSH disconnects, and prunes completed torrent caches automatically.
+- **Built for terabyte archives:** Raises `RLIMIT_NOFILE` on Unix systems and clears oversized BEP-9 `metadata_size` handshakes above 16 MiB so massive swarms stay connected.
+- **Agent-first CLI contract:** Structured `--json` and `--ndjson` streams, stdin pipelines, `--dry-run` previews, deterministic exit codes, and `--max-files` / `--max-bytes-gb` safety caps.
 
-## Installation
-
-### Homebrew
+## Install
 
 ```sh
+# Homebrew
 brew install wjkoh/tap/torrentpick
-```
 
-### Nix Flakes
-
-```sh
+# Nix Flakes
 nix profile install github:wjkoh/torrentpick
-# or run directly without installing
+# or run without installing
 nix run github:wjkoh/torrentpick -- --help
-```
 
-### Go
-
-```sh
+# Go
 go install github.com/wjkoh/torrentpick/cmd/torrentpick@latest
 ```
 
-### From Source
+## Commands at a Glance
+
+### Interactive TUI
 
 ```sh
-git clone https://github.com/wjkoh/torrentpick.git
-cd torrentpick
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o ./torrentpick ./cmd/torrentpick
-```
+# Search torrents and start or manage transfers (auto-starts daemon)
+torrentpick -o ./downloads ~/torrents/*.torrent
 
-## Quick Start
-
-### Interactive Live TUI
-
-```sh
-torrentpick -o ~/downloads/open-archives ~/torrents/*.torrent
-```
-
-- **Search:** Type multiple space-separated keywords for `AND` matching, and prefix any term with `!` to exclude matches.
-- **Download or pause:** Press `TAB` or `ENTER` on a file to start downloading immediately, pause an active transfer, or resume a paused job.
-- **Manage transfers:** Press `→` to expand per-file progress on multi-file jobs, `Ctrl+D` to remove a job, `Ctrl+S` to cycle sort order, `Ctrl+U` to clear search, and `Ctrl+K` to clean completed transfers.
-- **Detach safely:** Press `ESC`, `Ctrl+C`, or `q` twice to close the UI while transfers continue in the background, or press `k` in the modal to stop the daemon immediately. Run `torrentpick` with no arguments anytime to reattach.
-- **Standalone foreground mode:** Add `--standalone` to run without a daemon while keeping persistent piece resume inside `<outDir>/.torrentpick-state/`.
-
-### Daemon Management
-
-```sh
-# Reattach the unified TUI directly to the running daemon (alias: torrentpick watch)
+# View and manage live transfers in the running daemon
 torrentpick
 
-# Inspect jobs, per-file progress, or raw peer/piece diagnostics
-torrentpick status
-torrentpick status -v
-torrentpick status --debug
-torrentpick status --json
-
-# Control individual or completed jobs
-torrentpick pause job-1
-torrentpick resume job-1
-torrentpick remove job-1
-torrentpick remove --completed
-
-# Stop the background daemon cleanly
-torrentpick daemon --stop
+# Run in foreground without the background daemon (resumes via <out>/.torrentpick-state/)
+torrentpick --standalone -o ./downloads ~/torrents/*.torrent
 ```
 
-## AI-Agent and Automation Interface
+| Key | Search + Transfers Mode | Transfers-Only Mode (`torrentpick`) |
+| :--- | :--- | :--- |
+| **`↑` / `↓`** | Move across pinned transfers and files | Move across transfers (`j` / `k` also supported) |
+| **`TAB` / `ENTER`** | Start file download, or pause/resume transfer | Pause or resume transfer (`p` / `r` also supported) |
+| **`→` / `←`** | Expand or collapse per-file progress | Expand or collapse per-file progress (`Space` / `v` also supported) |
+| **`Ctrl+D`** | Cancel and remove highlighted transfer | Cancel and remove transfer (`d` / `x` also supported) |
+| **`Ctrl+K`** | Clean completed transfers | Clean completed transfers (`c` also supported) |
+| **`Ctrl+S` / `Ctrl+U`** | Cycle sort order / clear search query | n/a |
+| **`ESC` / `Ctrl+C` / `q`** | Open detach modal (`q` when search is empty) | Open detach modal |
 
-Every non-interactive subcommand supports clean machine-readable JSON on `stdout`, keeps human diagnostics on `stderr`, and returns predictable exit codes.
+### Transfers and Daemon
 
 ```sh
-# 1. Index and search multiple .torrent files with sorting
+torrentpick status              # Summary table of daemon and transfers
+torrentpick status -v           # Per-torrent and per-file breakdown
+torrentpick status --json       # Structured JSON for scripts and agents
+torrentpick status --debug      # Raw peer and wire telemetry
+torrentpick pause job-1         # Pause one transfer
+torrentpick resume job-1        # Resume a paused transfer
+torrentpick remove job-1        # Cancel and remove one transfer
+torrentpick remove --completed  # Clear all finished transfers
+torrentpick daemon --stop       # Stop the background daemon cleanly
+```
+
+### Headless and AI-Agent Automation
+
+```sh
+# 1. Search multiple torrents with multi-word AND + !exclude and sort by size
 torrentpick list --json --sort size-desc -q "climate 2026 !demo" ~/torrents/
 
-# 2. Preview exact destination paths and total bytes without touching the network
+# 2. Preview exact destinations and byte totals without touching the network
 torrentpick download --dry-run --json -o ./out --match "climate !demo" ~/torrents/
 
 # 3. Pipe filtered NDJSON entries directly into download with safety caps
@@ -122,19 +108,20 @@ torrentpick list --ndjson -q "Sintel_meta" Sintel_archive.torrent \
 torrentpick download --json --wait -o ./out --select "0:1,0:3-5,1:1" a.torrent b.torrent
 ```
 
-### Subcommand Reference
+### Common Flags
 
-| Command | Purpose |
-| :--- | :--- |
-| **`torrentpick <torrent\|dir>...`** | Open unified live TUI to search torrents and manage transfers (saves catalog session in daemon) |
-| **`torrentpick`** | Reattach unified TUI to running daemon (restores last catalog, or transfers-only if none) |
-| **`status`** | Print daemon health and transfer summaries with `-v`, `--json`, or `--debug` |
-| **`pause` / `resume`** | Pause or resume a daemon transfer by job ID |
-| **`remove`** | Remove a single job by ID, `--completed`, or `--all` |
-| **`daemon`** | Run the Unix-socket background daemon or stop it via `--stop` |
-| **`list`** | Instant bencode search with `-q`, `--regex`, `--sort`, `--limit`, `--json`, and `--ndjson` |
-| **`download`** | Strictly headless selective download via `--select`, `--match`, `--match-regex`, or `--from-stdin` |
-| **`version`** | Print build version in plain text or `--json` |
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| **`-o`, `--out`** | `./downloads` | Destination directory for downloaded files |
+| **`-q`, `--query`** | `""` | Search filter using multi-word `AND` and `!exclude` |
+| **`--flatten`** | `false` | Write files directly in `-o` using basenames |
+| **`--seed-time`** | `0` | Minutes to keep seeding after completion |
+| **`--skip-existing`** | `true` | Skip files already on disk with exact expected size |
+| **`--standalone`** | `false` | Force foreground transfer without the daemon |
+| **`--dry-run`** | `false` | Emit planned targets without downloading |
+| **`--max-files`** | `50` | Safety cap on matched files in headless mode (`0` disables) |
+| **`--max-bytes-gb`** | `0` | Safety cap on total download size in GiB (`0` disables) |
+| **`--json` / `--ndjson`** | `false` | Machine-readable output on `stdout` |
 
 ### Exit Codes
 
@@ -143,12 +130,12 @@ torrentpick download --json --wait -o ./out --select "0:1,0:3-5,1:1" a.torrent b
 | **0** | Success or user cancelled interactive picker |
 | **1** | Runtime, filesystem, daemon, or transfer error |
 | **2** | Invalid flags, missing arguments, or malformed input |
-| **3** | Safety guardrail exceeded on `--max-files` or `--max-bytes-gb` |
+| **3** | Safety guardrail exceeded (`--max-files` or `--max-bytes-gb`) |
 
 ## Development and Testing
 
 ```sh
-# Format, vet, and run unit, TUI, localhost-swarm, and E2E binary tests with race detector
+# Run unit, TUI, daemon, localhost-swarm, and E2E binary tests with race detector
 go test -race -count=1 ./...
 
 # Opt-in live WAN selective download test against Blender CC-BY Sintel on archive.org (~7 KiB)
