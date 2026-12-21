@@ -73,7 +73,7 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 				return ExitOK
 			}
 		}
-		fmt.Fprintf(stderr, "No daemon running yet. Pass .torrent files or a folder to search and start transfers (e.g. 'torrentpick ~/Downloads').\n\n")
+		fmt.Fprintf(stderr, "No daemon running yet. Pass .torrent files or a folder to search (e.g. 'torrentpick -o ./out ~/Downloads/*.torrent'; defaults to ./downloads if -o is omitted).\n\n")
 		printRootUsage(stderr, version)
 		return ExitUsage
 	}
