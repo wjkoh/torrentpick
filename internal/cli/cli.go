@@ -62,8 +62,8 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 	if len(args) == 0 {
 		// When run interactively with no arguments and a daemon is running,
 		// open the unified TUI directly in live transfers view.
+		stateDir := daemon.DefaultStateDir()
 		if isTerminalReader(stdin) {
-			stateDir := daemon.DefaultStateDir()
 			if health, err := daemon.Probe(stateDir); err == nil {
 				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 				defer stop()
@@ -73,6 +73,7 @@ func Run(args []string, version string, stdin io.Reader, stdout, stderr io.Write
 				return ExitOK
 			}
 		}
+		fmt.Fprintf(stderr, "No daemon running yet. Pass .torrent files or a folder to search and start transfers (e.g. 'torrentpick ~/Downloads').\n\n")
 		printRootUsage(stderr, version)
 		return ExitUsage
 	}
@@ -107,7 +108,7 @@ func printRootUsage(w io.Writer, version string) {
 
 Interactive TUI:
   torrentpick [flags] <torrent|dir> ...   Search torrents and manage live transfers (auto-starts daemon)
-  torrentpick                             View and manage live daemon transfers
+  torrentpick                             View and manage live transfers (when daemon is running)
 
 Transfers & Daemon:
   torrentpick status [-v | --json | --debug]          Show daemon and transfer status

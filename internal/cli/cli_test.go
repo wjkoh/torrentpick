@@ -105,6 +105,11 @@ func TestResolveSeedingFlagsMatrix(t *testing.T) {
 }
 
 func TestCLIRootHelpVersionAndErrors(t *testing.T) {
+	code, _, stderr := runCLI(nil, "")
+	if code != ExitUsage || !strings.Contains(stderr, "No daemon running yet.") || !strings.Contains(stderr, "torrentpick ~/Downloads") {
+		t.Fatalf("bare invocation missing first-run guidance: code=%d stderr=%s", code, stderr)
+	}
+
 	code, stdout, stderr := runCLI([]string{"--help"}, "")
 	if code != ExitOK || !strings.Contains(stdout, "selective multi-torrent downloader") {
 		t.Fatalf("help failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
